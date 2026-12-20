@@ -43,7 +43,7 @@ using qsa_ssd_detail::kRequestHeaderBytes;
 using qsa_ssd_detail::kRequestSlots;
 using qsa_ssd_detail::RequestSlot;
 
-constexpr std::int32_t kFlushCapacity   = 2048;
+constexpr std::int32_t kFlushCapacity   = 32768;
 constexpr std::size_t kAlign            = 256;
 constexpr std::size_t kFileReadDepth    = 128;
 constexpr int kAppendBatchTokens        = 64;
