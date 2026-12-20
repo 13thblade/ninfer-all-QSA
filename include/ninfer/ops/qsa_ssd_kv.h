@@ -41,6 +41,9 @@ enum QsaSsdControl : int {
     kQsaSsdFlushTail     = 6,  // flush ring producer index (GPU)
     kQsaSsdFlushedMax    = 7,  // one past the highest block written to the file (worker)
     kQsaSsdLock          = 8,  // system-scope spin lock between GPU append and host worker
+    kQsaSsdSieveHead     = 9,  // SIEVE FIFO head (newest inserted slot, -1 empty)
+    kQsaSsdSieveTail     = 10, // SIEVE FIFO tail (oldest slot, -1 empty)
+    kQsaSsdSieveHand     = 11, // SIEVE eviction hand (scans tail -> head, -1 wraps to tail)
     kQsaSsdControlWords  = 32,
 };
 
@@ -55,6 +58,9 @@ struct QsaSsdHotMap {
     std::uint32_t* slot_gen       = nullptr; // [slots] completion generation
     std::uint32_t* slot_ref       = nullptr; // [slots] prefetch round that referenced the slot
     std::uint32_t* slot_busy      = nullptr; // [slots] 1 while an append kernel writes the slot
+    std::uint32_t* slot_visited   = nullptr; // [slots] SIEVE visited bit (1 = referenced since last scan)
+    std::int32_t* slot_prev       = nullptr; // [slots] SIEVE FIFO link toward newer (head)
+    std::int32_t* slot_next       = nullptr; // [slots] SIEVE FIFO link toward older (tail)
     std::int32_t* free_slots      = nullptr; // [slots] free stack
     std::int32_t* control         = nullptr; // [kQsaSsdControlWords]
     std::uint32_t* flush_entries  = nullptr; // [flush_capacity * 3] {block, slot, gen}

@@ -354,7 +354,7 @@ std::size_t qsa_ssd_hot_map_bytes(std::int32_t blocks, std::int32_t slots,
         throw std::invalid_argument("qsa_ssd_hot_map: blocks, slots and flush capacity must be positive");
     }
     const auto words = [](std::int64_t n) { return align_up(static_cast<std::size_t>(n) * 4, kAlign); };
-    return words(blocks) + 8 * words(slots) + words(kQsaSsdControlWords) +
+    return words(blocks) + 11 * words(slots) + words(kQsaSsdControlWords) +
            words(static_cast<std::int64_t>(flush_capacity) * 3);
 }
 
@@ -379,6 +379,9 @@ QsaSsdHotMap qsa_ssd_hot_map(void* memory, std::int32_t blocks, std::int32_t slo
     map.slot_gen       = take(slots);
     map.slot_ref       = take(slots);
     map.slot_busy      = take(slots);
+    map.slot_visited   = take(slots);
+    map.slot_prev      = reinterpret_cast<std::int32_t*>(take(slots));
+    map.slot_next      = reinterpret_cast<std::int32_t*>(take(slots));
     map.free_slots     = reinterpret_cast<std::int32_t*>(take(slots));
     map.control        = reinterpret_cast<std::int32_t*>(take(kQsaSsdControlWords));
     map.flush_entries  = take(static_cast<std::int64_t>(flush_capacity) * 3);
@@ -473,6 +476,9 @@ void init_hot_map(Layer& layer) {
     // yet, Round == 0) pass kNoRefRound, which no slot ever carries.
     std::memset(m.slot_ref, 0, static_cast<std::size_t>(m.slots) * sizeof(std::uint32_t));
     std::memset(m.slot_busy, 0, static_cast<std::size_t>(m.slots) * sizeof(std::uint32_t));
+    std::memset(m.slot_visited, 0, static_cast<std::size_t>(m.slots) * sizeof(std::uint32_t));
+    std::memset(m.slot_prev, 0xFF, static_cast<std::size_t>(m.slots) * sizeof(std::int32_t));
+    std::memset(m.slot_next, 0xFF, static_cast<std::size_t>(m.slots) * sizeof(std::int32_t));
     for (std::int32_t i = 0; i < m.slots; ++i) { m.free_slots[i] = i; }
     std::memset(m.control, 0, kQsaSsdControlWords * sizeof(std::int32_t));
     m.control[kQsaSsdFreeCount]     = m.slots;
@@ -480,9 +486,47 @@ void init_hot_map(Layer& layer) {
     m.control[kQsaSsdError]         = 0;
     m.control[kQsaSsdFlushHead]     = 0;
     m.control[kQsaSsdFlushTail]     = 0;
+    m.control[kQsaSsdSieveHead]     = -1;
+    m.control[kQsaSsdSieveTail]     = -1;
+    m.control[kQsaSsdSieveHand]     = -1;
     layer.writes_pending            = 0;
     layer.host_io_busy              = false;
     std::fill(layer.slot_writing.begin(), layer.slot_writing.end(), std::uint8_t{0});
+}
+
+// SIEVE FIFO helpers (called under L.mutex, with no append kernel running on the layer). The
+// list runs head (newest inserted slot) -> tail (oldest); `prev` points toward the head and
+// `next` toward the tail. Hits only set `slot_visited`; the eviction hand scans from the tail
+// toward the head, clearing visited bits and evicting the first unvisited eligible slot.
+void sieve_insert_locked(QsaSsdHotMap& m, int slot) {
+    m.slot_visited[slot] = 0;
+    m.slot_prev[slot]    = -1;
+    const int head       = load_acquire(&m.control[kQsaSsdSieveHead]);
+    m.slot_next[slot]    = head;
+    if (head >= 0) {
+        m.slot_prev[head] = slot;
+    } else {
+        store_release(&m.control[kQsaSsdSieveTail], slot);
+    }
+    store_release(&m.control[kQsaSsdSieveHead], slot);
+}
+
+void sieve_remove_locked(QsaSsdHotMap& m, int slot) {
+    const int prev = m.slot_prev[slot];
+    const int next = m.slot_next[slot];
+    if (prev >= 0) {
+        m.slot_next[prev] = next;
+    } else {
+        store_release(&m.control[kQsaSsdSieveHead], next);
+    }
+    if (next >= 0) {
+        m.slot_prev[next] = prev;
+    } else {
+        store_release(&m.control[kQsaSsdSieveTail], prev);
+    }
+    m.slot_prev[slot]    = -1;
+    m.slot_next[slot]    = -1;
+    m.slot_visited[slot] = 0;
 }
 
 // Free-stack push under L.mutex; only the host pops, so the count needs no CAS.
@@ -644,37 +688,53 @@ struct QsaSsdTier::Impl {
     // Frees one clean slot and returns it, or -1. Dirty slots are left for the writer: they are
     // still mapped (hits) until their flush ring entry retires, and once clean they can be
     // evicted without any I/O on the caller's path. Called under L.mutex with no append kernel.
+    // SIEVE eviction: scan from the hand toward the head (oldest -> newest); visited slots get
+    // one second chance (bit cleared), the first unvisited eligible slot is evicted. Slots that
+    // cannot be evicted right now (busy, being written, dirty, frontier guard, mid-record,
+    // referenced by this round) are skipped without touching their visited bit.
     int evict_one(Layer& L, std::uint32_t round) {
         auto& m = L.map;
         const int frontier = load_acquire(&m.control[kQsaSsdFrontierBlock]);
-        int hand           = load_acquire(&m.control[kQsaSsdHand]);
-        for (int tries = 0; tries < m.slots * 2; ++tries) {
-            hand = (hand + 1) % m.slots;
+        int hand           = load_acquire(&m.control[kQsaSsdSieveHand]);
+        const int limit    = m.slots * 2 + 8;
+        for (int tries = 0; tries < limit; ++tries) {
+            if (hand < 0) {
+                hand = load_acquire(&m.control[kQsaSsdSieveTail]);
+                if (hand < 0) {
+                    store_release(&m.control[kQsaSsdSieveHand], -1);
+                    return -1;
+                }
+            }
             const int slot = hand;
-            if (m.slot_block[slot] < 0) { continue; }
-            if (load_acquire_u(&m.slot_ref[slot]) == round) { continue; }
-            if (load_acquire_u(&m.slot_busy[slot]) != 0) { continue; }
-            if (L.slot_writing[slot] != 0) { continue; }
-            const int b = m.slot_block[slot];
-            // Never evict the frontier or the recent window: a rejected draft rewrites positions
-            // in the last few blocks, and re-appending a mid-record token needs the block's
-            // earlier tokens still in the record.
-            if (frontier >= 0 && b + kEvictGuardBlocks > frontier) { continue; }
-            if (m.slot_high[slot] != 3) { continue; }
-            if (load_acquire_u(&m.slot_dirty[slot]) != 0) { continue; }
+            const int next = m.slot_prev[slot]; // toward the head; -1 wraps to the tail
+            const int b    = m.slot_block[slot];
+            if (b < 0 || load_acquire_u(&m.slot_ref[slot]) == round ||
+                load_acquire_u(&m.slot_busy[slot]) != 0 || L.slot_writing[slot] != 0 ||
+                m.slot_high[slot] != 3 || load_acquire_u(&m.slot_dirty[slot]) != 0 ||
+                (frontier >= 0 && b + kEvictGuardBlocks > frontier)) {
+                hand = next;
+                continue;
+            }
+            if (load_acquire_u(&m.slot_visited[slot]) != 0) {
+                store_release_u(&m.slot_visited[slot], 0);
+                hand = next;
+                continue;
+            }
             store_release(&m.table[b], -1);
             m.slot_block[slot]    = -1;
             m.slot_complete[slot] = 0;
             m.slot_high[slot]     = 0;
             m.slot_dirty[slot]    = 0;
             m.slot_busy[slot]     = 0;
-            store_release(&m.control[kQsaSsdHand], hand);
+            sieve_remove_locked(m, slot);
+            store_release(&m.control[kQsaSsdSieveHand], next);
             {
                 std::lock_guard<std::mutex> lock(stats_mutex);
                 ++stats.evictions;
             }
             return slot;
         }
+        store_release(&m.control[kQsaSsdSieveHand], hand);
         return -1;
     }
 
@@ -963,6 +1023,7 @@ struct QsaSsdTier::Impl {
                     int value = load_acquire(&m.table[b]);
                     if (value >= 0) {
                         store_release_u(&m.slot_ref[value], round);
+                        store_release_u(&m.slot_visited[value], 1u);
                         ++c.hits;
                         continue;
                     }
@@ -975,6 +1036,7 @@ struct QsaSsdTier::Impl {
                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                         if (value >= 0) {
                             store_release_u(&m.slot_ref[value], round);
+                            store_release_u(&m.slot_visited[value], 1u);
                             ++c.hits;
                         }
                         continue;
@@ -1034,6 +1096,7 @@ struct QsaSsdTier::Impl {
                     m.slot_high[hot_slot]     = 3;
                     m.slot_busy[hot_slot]     = 0;
                     store_release(&m.table[b], hot_slot);
+                    sieve_insert_locked(m, hot_slot);
                 }
             } else if (c.error == 6 || c.error == 7) {
                 for (std::size_t i = 0; i < c.blocks.size(); ++i) {
@@ -1172,6 +1235,9 @@ struct QsaSsdTier::Impl {
             prefill_slots.resize(limit);
             for (std::uint32_t b = 0; b < limit; ++b) {
                 prefill_slots[b] = load_acquire(&L.map.table[b]);
+                if (prefill_slots[b] >= 0) {
+                    store_release_u(&L.map.slot_visited[prefill_slots[b]], 1u);
+                }
             }
         }
         // Validate missing blocks before touching staging.

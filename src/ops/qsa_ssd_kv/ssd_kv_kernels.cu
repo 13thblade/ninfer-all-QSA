@@ -108,6 +108,17 @@ __global__ void __launch_bounds__(128)
                     store_u(&map.slot_busy[slot], 1u);
                     store_u(&map.slot_gen[slot], load_u(&map.slot_gen[slot]) + 1u);
                     store_i(&map.table[b], slot);
+                    // SIEVE: a new block enters at the FIFO head with visited = 0.
+                    store_u(&map.slot_visited[slot], 0u);
+                    store_i(&map.slot_prev[slot], -1);
+                    const int sieve_head = load_i(&map.control[kQsaSsdSieveHead]);
+                    store_i(&map.slot_next[slot], sieve_head);
+                    if (sieve_head >= 0) {
+                        store_i(&map.slot_prev[sieve_head], slot);
+                    } else {
+                        store_i(&map.control[kQsaSsdSieveTail], slot);
+                    }
+                    store_i(&map.control[kQsaSsdSieveHead], slot);
                     const int frontier = load_i(&map.control[kQsaSsdFrontierBlock]);
                     if (b > frontier) { store_i(&map.control[kQsaSsdFrontierBlock], b); }
                 } else {
@@ -116,6 +127,7 @@ __global__ void __launch_bounds__(128)
                     store_u(&map.slot_dirty[slot], 1u);
                     store_u(&map.slot_busy[slot], 1u);
                     store_u(&map.slot_gen[slot], load_u(&map.slot_gen[slot]) + 1u);
+                    store_u(&map.slot_visited[slot], 1u);
                     if (off > load_u(&map.slot_high[slot])) {
                         store_u(&map.slot_high[slot], off);
                     }
