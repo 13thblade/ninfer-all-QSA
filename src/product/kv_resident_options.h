@@ -48,4 +48,45 @@ bool parse_kv_resident_option(std::string_view option, std::optional<std::uint32
     return true;
 }
 
+
+// --hostKV-resident, the SSD KV tier of the QSA sparse branch (Qwen3.8-27B only): the pinned
+// host hot-pool size per (lane, layer>=1) in front of the per-layer SSD files.
+inline constexpr const char* kHostKvResidentHelp =
+    "  --hostKV-resident N|auto      Qwen3.8-27B with --qwen38-27b-qsa and a\n"
+    "                                streaming --kv-resident: pinned host hot-pool\n"
+    "                                size per lane and layer for L07+ whose KV lives\n"
+    "                                in SSD files on the system disk (auto: 32768;\n"
+    "                                0 keeps the SSD tier off; BF16 KV only)\n"
+    "  --kv-ssd-dir PATH             directory of the SSD KV files\n"
+    "                                (default /var/tmp/ninfer-kv-ssd)\n";
+
+template <class Value>
+bool parse_host_kv_resident_option(std::string_view option, std::uint32_t& out, Value&& value) {
+    if (option != "--hostKV-resident" && option != "--host-kv-resident") { return false; }
+    const std::string text(value());
+    if (text == "auto") {
+        out = 32768;
+    } else if (text == "0" || text == "off") {
+        out = 0;
+    } else {
+        std::uint32_t positions = 0;
+        const auto [end, error] =
+            std::from_chars(text.data(), text.data() + text.size(), positions);
+        if (error != std::errc{} || end != text.data() + text.size()) {
+            throw std::invalid_argument(
+                "--hostKV-resident takes a position count (0 keeps the SSD tier off), or auto");
+        }
+        out = positions;
+    }
+    return true;
+}
+
+template <class Value>
+bool parse_kv_ssd_dir_option(std::string_view option, std::string& out, Value&& value) {
+    if (option != "--kv-ssd-dir") { return false; }
+    out = std::string(value());
+    if (out.empty()) { throw std::invalid_argument("--kv-ssd-dir needs a directory path"); }
+    return true;
+}
+
 } // namespace ninfer::product

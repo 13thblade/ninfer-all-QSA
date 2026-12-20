@@ -2118,6 +2118,19 @@ void TextContext::qsa_lookahead_prepare(const BlockParameters& target, int targe
             sequence_lanes_[part_index], target_full_index, phase, dense_prefill,
             dense_prefill ? nullptr : &qsa_lookahead_pending_.selected[part_index],
             dense_prefill ? nullptr : &qsa_lookahead_pending_.counts[part_index], stream);
+        // --hostKV-resident: the target layer (full index >= 1) reads its KV from the pinned hot
+        // pool; publish the prefetch of its selected blocks now so the worker fills the missing
+        // blocks while the GDN layers between here and the target layer run.
+        qwen3_5::QsaStreamState* const stream_state = qsa_indexer_->stream;
+        if (!dense_prefill && phase != Phase::Prefill && target_full_index >= 1 &&
+            stream_state != nullptr && stream_state->ssd != nullptr &&
+            static_cast<std::uint32_t>(part.width) <= stream_state->width) {
+            stream_state->ssd->request_prefetch(
+                sequence_lanes_[part_index], static_cast<std::uint32_t>(target_full_index),
+                qsa_lookahead_pending_.selected[part_index],
+                qsa_lookahead_pending_.counts[part_index], call_positions.data, part.width,
+                stream);
+        }
     }
     qsa_lookahead_pending_.target_full_index = target_full_index;
 }
@@ -2157,6 +2170,10 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
     const float scale =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim)));
     qwen3_5::QsaStreamState* qsa_stream = qsa_indexer_->stream;
+    // --hostKV-resident: layer 0 (L03) keeps its pinned host copy and the original stream path;
+    // layers 1.. (L07 on) keep their KV in the SSD tier's pinned hot pool / SSD files.
+    const bool ssd_layer = qsa_stream != nullptr && qsa_stream->ssd != nullptr &&
+                           full_attention_index >= 1;
     // --qsa-prefill forces sparse prefill; otherwise NINFER_QSA_DENSE_PREFILL=0 keeps its legacy
     // meaning of "not dense". The default (no flag, no env) keeps prefill dense.
     const bool dense_prefill = qsa_dense_prefill(phase);
@@ -2208,6 +2225,14 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
             selected = qsa_lookahead_pending_.selected[part_index];
             counts   = qsa_lookahead_pending_.counts[part_index];
         }
+        // Without the lookahead preparation the selection was just computed at this layer; a
+        // narrow SSD call publishes its prefetch here and waits below (no overlap, still correct).
+        if (!prepared && !dense_prefill && ssd_layer && phase != Phase::Prefill &&
+            W <= static_cast<std::int32_t>(qsa_stream->width)) {
+            qsa_stream->ssd->request_prefetch(
+                lane, static_cast<std::uint32_t>(full_attention_index), selected, counts,
+                call_positions.data, W, stream);
+        }
         // The part's K/V rows enter the lane's cache before the sparse attention reads
         // them, as the dense branch's fused append does. Under --kv-resident the pinned
         // host copy is the ONLY authoritative one: the device text-KV pool holds a
@@ -2219,7 +2244,9 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
             stream_layer = &qsa_stream->layer_states[
                 static_cast<std::size_t>(lane) * qsa_stream->layers +
                 static_cast<std::size_t>(full_attention_index)];
-            ops::kv_cache_append(k_span, v_span, call_positions, stream_layer->host, stream);
+            if (!ssd_layer) {
+                ops::kv_cache_append(k_span, v_span, call_positions, stream_layer->host, stream);
+            }
         } else {
             const qwen3_5::PagedKVCacheView& view =
                 qsa_kv_views_.empty() ? kv_ : qsa_kv_views_[part_index];
@@ -2248,7 +2275,75 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
         // sets stream_slots only for `qsa && kv_resident_positions != 0`). A model without the
         // flag keeps its native dense attention, so it never reaches this phase test.
         if (qsa_stream != nullptr) {
-            if (phase != Phase::Prefill && W <= static_cast<std::int32_t>(qsa_stream->width)) {
+            const bool narrow_call =
+                phase != Phase::Prefill && W <= static_cast<std::int32_t>(qsa_stream->width);
+            if (ssd_layer) {
+                // --hostKV-resident: layers 1.. resolve from the pinned hot pool. A narrow call
+                // waits for the lookahead prefetch, appends its own rows to the hot pool and
+                // resolves the selected blocks into the device pool; a wide call fills the
+                // lane's pinned prefill staging from hot pool / SSD, copies it to the device
+                // staging layer and reads that densely.
+                ops::QsaSsdTier* const ssd = qsa_stream->ssd;
+                const auto ssd_layer_index = static_cast<std::uint32_t>(full_attention_index);
+                if (narrow_call) {
+                    ssd->wait_prefetch(lane, ssd_layer_index);
+                    ssd->append(k_span, v_span, call_positions, lane, ssd_layer_index, stream);
+                    ops::kv_stream_resolve_hot(
+                        stream_layer->map, first, selected, counts,
+                        ssd->hot_source(lane, ssd_layer_index), stream_layer->pool, verifying,
+                        stream);
+                    ssd->seal_stream(lane, ssd_layer_index, stream);
+                    read = stream_layer->pool;
+                    qsa_stream->staged_lane  = -1;
+                    qsa_stream->staged_layer = -1;
+                } else {
+                    wide_stream_call = true;
+                    CUDA_CHECK(cudaMemcpyAsync(&first_host, first.data, sizeof(std::int32_t),
+                                               cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (first_host == 0) {
+                        ops::kv_stream_reset(stream_layer->map, stream);
+                        ssd->reset_layer(lane, ssd_layer_index);
+                        qsa_stream->staged_lane  = -1;
+                        qsa_stream->staged_layer = -1;
+                    }
+                    ssd->load_history(lane, ssd_layer_index,
+                                      static_cast<std::uint32_t>(first_host));
+                    const std::uint32_t used_pages =
+                        (static_cast<std::uint32_t>(first_host) + kPagedKVPageSize - 1U) /
+                        static_cast<std::uint32_t>(kPagedKVPageSize);
+                    if (used_pages != 0) {
+                        const PagedKVLayerView& staged = ssd->staging_view(lane);
+                        const Tensor* src_planes[4] = {&staged.k_pages, &staged.v_pages,
+                                                       &staged.k_scale_pages,
+                                                       &staged.v_scale_pages};
+                        const Tensor* dst_planes[4] = {&qsa_stream->staging.k_pages,
+                                                       &qsa_stream->staging.v_pages,
+                                                       &qsa_stream->staging.k_scale_pages,
+                                                       &qsa_stream->staging.v_scale_pages};
+                        for (std::size_t i = 0; i < 4; ++i) {
+                            if (src_planes[i]->data == nullptr ||
+                                dst_planes[i]->data == nullptr) {
+                                continue;
+                            }
+                            const std::size_t page_bytes =
+                                static_cast<std::size_t>(dst_planes[i]->nb[3]);
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                dst_planes[i]->data, src_planes[i]->data,
+                                static_cast<std::size_t>(used_pages) * page_bytes,
+                                cudaMemcpyHostToDevice, stream));
+                        }
+                    }
+                    ops::kv_cache_append(k_span, v_span, call_positions, qsa_stream->staging,
+                                         stream);
+                    ssd->append(k_span, v_span, call_positions, lane, ssd_layer_index, stream);
+                    qsa_stream->staged_lane       = static_cast<std::int32_t>(lane);
+                    qsa_stream->staged_layer      = full_attention_index;
+                    qsa_stream->staged_generation = qsa_stream->lane_generation[lane];
+                    qsa_stream->staged_end        = static_cast<std::uint32_t>(first_host + W);
+                    read = qsa_stream->staging;
+                }
+            } else if (narrow_call) {
                 // Streamed tier: the lane's prefix blocks the host copy does not hold source
                 // from the writers' stream images (the per-lane pinned segment table the
                 // admission's stage built); the host path serves the lane's own blocks.

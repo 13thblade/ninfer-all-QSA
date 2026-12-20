@@ -137,6 +137,28 @@ inline void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_positi
     kv_stream_resolve(map, first_position, selected, counts, host, pool, {}, draft_columns, stream);
 }
 
+// The SSD tier's source for the blocks a resolve copies: the lane's pinned host hot pool. Block b
+// lives in hot slot table[b] (or is missing when < 0), at base + slot * record_bytes; each plane's
+// 4-token block is contiguous there in the pool plane's per-slot order, `plane_bytes[a]` bytes.
+struct KvStreamHotSource {
+    const unsigned char* base = nullptr;
+    const std::int32_t* table = nullptr;
+    std::uint64_t record_bytes = 0;
+    std::uint64_t plane_offset[4] = {0, 0, 0, 0};
+    std::int32_t plane_bytes[4]   = {0, 0, 0, 0};
+    std::int32_t plane_count      = 0;
+    std::int32_t slots            = 0; // slots of the hot pool (table values are < slots)
+};
+
+// As kv_stream_resolve, but copies each block from the pinned hot pool `hot` instead of the
+// identity-mapped host copy. The pool's table is the map's table as before; the resolve kernel is
+// the same, only the copy source changes. control[14] is set when a copied block is missing from
+// the hot pool (the caller treats it as a fatal tier error).
+void kv_stream_resolve_hot(const KvStreamMap& map, const Tensor& first_position,
+                           const Tensor& selected, const Tensor& counts,
+                           const KvStreamHotSource& hot, const PagedKVLayerView& pool,
+                           bool draft_columns, cudaStream_t stream);
+
 // Evicts the resident blocks among [first_block, end_block).
 void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
                      cudaStream_t stream);

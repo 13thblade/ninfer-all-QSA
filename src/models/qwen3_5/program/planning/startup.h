@@ -158,6 +158,10 @@ struct SequencePlanningInputs {
     // experts -> all resident, host/disk experts -> kDefaultKvResidentPositions).
     // Only meaningful with `qsa`.
     std::uint32_t kv_resident_positions     = 0;
+    // --hostKV-resident: positions of each (lane, layer>=1) pinned host hot pool in front of
+    // the per-layer SSD KV files. Zero keeps the SSD tier off (every layer uses its host copy).
+    std::uint32_t host_kv_resident_positions = 0;
+    std::string kv_ssd_dir;
     std::uint32_t draft_window              = 0;
     std::uint32_t lookup_ngram             = 0;
     MtpDraftPolicy mtp_policy               = MtpDraftPolicy::Fixed;
@@ -212,6 +216,8 @@ struct SequencePlanImpl {
     bool qsa                               = false;
     bool qsa_prefill                       = false;
     std::uint32_t kv_resident_positions     = 0;
+    std::uint32_t host_kv_resident_positions = 0;
+    std::string kv_ssd_dir;
     // Derived stream geometry: device pool slots (4 tokens each), the widest
     // call that may resolve from the pool, total 4-token blocks and 64-token
     // pages of the host copy. All zero when streaming is off.

@@ -1170,6 +1170,9 @@ public:
     // stay per lane and the next sequence on a lane reuses them from position zero.
     std::optional<qwen3_5::QsaStreamState> qsa_stream_state;
     std::vector<std::unique_ptr<PinnedHostBuffer>> qsa_stream_host;
+    // --hostKV-resident: the SSD tier for layers 1.. (owned here; its worker thread and pinned
+    // buffers are destroyed with it, after the compute streams are drained).
+    std::unique_ptr<ops::QsaSsdTier> qsa_ssd_tier;
     // --kv-resident: one device word per lane, zeroed before each decode round and set by the
     // resolve kernels to the worst overflow code any of the lane's layers reported. The MTP
     // acceptance path reads it on the device, before the host synchronization point.

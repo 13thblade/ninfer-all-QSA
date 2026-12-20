@@ -22,6 +22,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_prefill.h"
+#include "core/device_wait.h"
 
 #include <algorithm>
 #include <cstring>
@@ -73,6 +74,14 @@ void ProgramImpl::qsa_end_lane_tenure(std::uint32_t lane) noexcept {
     ++generation;
     if (generation == 0) { ++generation; }
     invalidate_lane_staging(*qsa_stream_state, lane);
+    // --hostKV-resident: the lane's SSD tier files and hot pools belong to the tenure too; drain
+    // the device stream that may still read/write them, then truncate and reset every layer.
+    if (qsa_stream_state->ssd != nullptr) {
+        try {
+            (void)ninfer::wait_for_stream(device.stream);
+            qsa_stream_state->ssd->reset_lane(lane);
+        } catch (...) {}
+    }
 }
 
 void ProgramImpl::qsa_drop_lane_retention(std::uint32_t lane, bool save_image) noexcept {

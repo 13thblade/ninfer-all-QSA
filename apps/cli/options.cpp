@@ -260,7 +260,8 @@ std::string usage_text(const char* argv0) {
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
-           std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
+           std::string(product::kKvResidentHelp) + std::string(product::kHostKvResidentHelp) +
+           std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"
            "SPECULATIVE DECODING\n"
@@ -568,6 +569,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                      [&] { return value(arg); })) {
         } else if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
                                                      [&] { return value(arg); })) {
+        } else if (product::parse_host_kv_resident_option(arg, options.host_kv_resident_positions,
+                                                          [&] { return value(arg); })) {
+        } else if (product::parse_kv_ssd_dir_option(arg, options.kv_ssd_dir,
+                                                    [&] { return value(arg); })) {
         } else if (product::parse_qsa_top_blocks_option(arg, options.qsa_top_blocks,
                                                             [&] { return value(arg); })) {
         } else if (product::parse_loop_kv_option(arg, options.loop_kv,

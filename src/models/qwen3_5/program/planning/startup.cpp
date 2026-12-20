@@ -29,6 +29,7 @@
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/kv_stream.h"
+#include "ninfer/ops/qsa_ssd_kv.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
@@ -1882,6 +1883,31 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             "--kv-resident needs --qwen38-27b-qsa on this model (Qwen3.8-Flash-Next "
             "uses its own executor)");
     }
+    if (!options.kv_ssd_dir.empty() && options.host_kv_resident_positions == 0) {
+        throw std::invalid_argument("--kv-ssd-dir needs --hostKV-resident (the SSD KV tier)");
+    }
+    if (options.host_kv_resident_positions != 0) {
+        if (!options.qwen38_27b_qsa) {
+            throw std::invalid_argument("--hostKV-resident needs --qwen38-27b-qsa");
+        }
+        if (resolved_kv_resident_positions(options) == 0) {
+            throw std::invalid_argument(
+                "--hostKV-resident needs a streaming --kv-resident window (not 0 or all)");
+        }
+        if (options.kv_cache != KvCacheStorage::BFloat16) {
+            throw std::invalid_argument(
+                "--hostKV-resident currently supports --kv-dtype bf16 only: the quantized KV "
+                "profiles carry scale planes whose SSD record layout is not implemented yet");
+        }
+        if (options.context_cache.enabled) {
+            throw std::invalid_argument(
+                "--hostKV-resident does not support context caching yet; disable it (ninfer "
+                "disables it by default)");
+        }
+        if (options.host_kv_resident_positions < 128) {
+            throw std::invalid_argument("--hostKV-resident must be at least 128 positions");
+        }
+    }
     // Decode and verify rounds run the target's projections with the prefill's Linear policies, one
     // call over every lane's verify columns. The cuBLAS prefill route has to stay out of them -- it
     // would put a weight-sized scratch into every round workspace and change decode numerics -- so
@@ -2073,6 +2099,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->steering_adapters   = inputs.steering_adapters;
     impl->steering_vectors    = inputs.steering_vectors;
     impl->kv_resident_positions = inputs.kv_resident_positions;
+    impl->host_kv_resident_positions = inputs.host_kv_resident_positions;
+    impl->kv_ssd_dir = inputs.kv_ssd_dir;
     if (inputs.qsa && inputs.kv_resident_positions != 0) {
         // The pool serves decode and verification only: a prefill reads the staged layer, because
         // its columns are committed prompt tokens and cannot be narrowed. Consecutive drafts'
@@ -2117,6 +2145,11 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 "-token context no longer fits the --kv-resident pool and every full-attention "
                 "layer keeps its KV resident; a smaller --max-context or "
                 "--qsa-top-blocks restores streaming";
+        }
+        if (inputs.host_kv_resident_positions != 0 && impl->stream_slots == 0) {
+            throw std::invalid_argument(
+                "--hostKV-resident needs an active --kv-resident streaming window: lower "
+                "--max-context or --qsa-top-blocks so the stream pool floor fits the context");
         }
     }
     impl->persistent          = persistent_layout(*impl);
@@ -2497,6 +2530,10 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .qsa                        = options.qwen38_27b_qsa,
         .qsa_prefill                = resolved_qsa_prefill(options),
         .kv_resident_positions      = resolved_kv_resident_positions(options),
+        .host_kv_resident_positions = options.host_kv_resident_positions,
+        .kv_ssd_dir                 = options.kv_ssd_dir.empty()
+                                          ? std::string(ops::kQsaSsdDefaultDirectory)
+                                          : options.kv_ssd_dir,
         .draft_window               = options.speculative.draft_tokens,
         .lookup_ngram               = options.speculative.lookup_ngram,
         .mtp_policy                 = options.speculative.mtp_policy,
@@ -2526,6 +2563,11 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     // row-bound KV views, but a multi-lane replay batch is an arbitrary subset of lanes, so no
     // single capture can serve it. QSA with more than one lane runs without CUDA graphs.
     if (inputs.qsa && inputs.max_concurrency > 1) {
+        inputs.use_cuda_graph = false;
+    }
+    // --hostKV-resident: the target layer waits on the host for its SSD prefetch, so the decode
+    // path cannot be a captured CUDA graph (a capture cannot block on the host).
+    if (inputs.host_kv_resident_positions != 0) {
         inputs.use_cuda_graph = false;
     }
     // --qwen38-27b-qsa: the QSA indexer state now rides in the StateImage (the pooled block keys,

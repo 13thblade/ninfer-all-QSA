@@ -402,7 +402,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
-           std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
+           std::string(product::kKvResidentHelp) + std::string(product::kHostKvResidentHelp) +
+           std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
@@ -1397,6 +1398,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
                                               [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_host_kv_resident_option(arg, options.host_kv_resident_positions,
+                                                   [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_kv_ssd_dir_option(arg, options.kv_ssd_dir,
+                                             [&] { return require_value(arg.c_str()); })) {
             continue;
         }
         if (product::parse_qsa_top_blocks_option(arg, options.qsa_top_blocks,

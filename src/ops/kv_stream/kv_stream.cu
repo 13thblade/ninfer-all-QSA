@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -119,6 +120,7 @@ __global__ void __launch_bounds__(kResolveThreads)
         m.control[11] = 0; // blocks the pool could place
         m.control[12] = 0; // blocks the fallback must keep
         m.control[13] = 0; // of those, the blocks the pool could place
+        m.control[14] = 0; // hot-source misses (SSD tier), read by the host on error
     }
     if (threadIdx.x < kWrittenBlocks) read_written[threadIdx.x] = 0;
     __syncthreads();
@@ -221,7 +223,11 @@ __global__ void __launch_bounds__(kResolveThreads)
                 const int pos = s_listed + w;
                 if (pos < capacity) {
                     m.copy_block[pos]   = b;
-                    m.copy_primary[pos] = 1; // a block the call wrote: column 0 must see it
+                    // 2 marks a block this call wrote (not a selected history block): a verify
+                    // call whose trailing columns clamp their position can leave the last block
+                    // of [low, high] unwritten, and the hot-pool copy skips it instead of
+                    // treating it as a missing prefetch.
+                    m.copy_primary[pos] = 2;
                 }
             }
         } else if (slot >= 0) {
@@ -421,6 +427,45 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
     }
 }
 
+// The SSD tier's copy: block b's per-slot plane bytes come from hot slot hot.table[b] in the
+// pinned hot pool (which shares the pool's per-slot plane order) into the GPU pool slot.
+struct HotPoolPlanes {
+    unsigned char* base[4] = {nullptr, nullptr, nullptr, nullptr};
+    int plane_bytes[4]     = {0, 0, 0, 0};
+    int count              = 0;
+};
+
+__global__ void __launch_bounds__(kCopyThreads)
+    copy_hot_kernel(KvStreamMap m, KvStreamHotSource hot, HotPoolPlanes pool) {
+    const int copies = m.control[2];
+    for (int k = blockIdx.x; k < copies; k += gridDim.x) {
+        const long long b    = m.copy_block[k];
+        const long long slot = m.copy_slot[k];
+        const long long hs   = *reinterpret_cast<const volatile int*>(&hot.table[b]);
+        if (hs < 0 || hs >= hot.slots) {
+            if (hs < 0 && m.copy_primary[k] == 2) {
+                // A block this call's [low, high] claims it wrote but its clamped verify columns
+                // never actually wrote (positions clamp at the extent); nothing reads it.
+                continue;
+            }
+            // The prefetch did not load a selected block. Publish the error for the host's check
+            // point and skip the copy.
+            printf("[ssd] hot miss block %lld hs %lld\n", b, hs);
+            atomicExch_system(m.control + 14, 1);
+            continue;
+        }
+        const unsigned char* source = hot.base + static_cast<unsigned long long>(hs) * hot.record_bytes;
+        for (int a = 0; a < pool.count; ++a) {
+            const int bytes = pool.plane_bytes[a];
+            const uint4* src =
+                reinterpret_cast<const uint4*>(source + hot.plane_offset[a]);
+            uint4* dst = reinterpret_cast<uint4*>(
+                pool.base[a] + static_cast<unsigned long long>(slot) * bytes);
+            for (int i = threadIdx.x; i < bytes / 16; i += blockDim.x) { dst[i] = src[i]; }
+        }
+    }
+}
+
 __global__ void reset_kernel(KvStreamMap m) {
     const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
     const long long start  = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -570,6 +615,67 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         static_cast<int*>(counts.data), tokens, stride, draft_columns);
     CUDA_CHECK(cudaGetLastError());
     copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes, prefix);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_resolve_hot(const KvStreamMap& map, const Tensor& first_position,
+                           const Tensor& selected, const Tensor& counts,
+                           const KvStreamHotSource& hot, const PagedKVLayerView& pool,
+                           bool draft_columns, cudaStream_t stream) {
+    require(map.table != nullptr, "an empty map");
+    require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
+                selected.ne[0] >= 1 && selected.ne[0] <= kQsaTopBlocksMax && selected.ne[1] > 0,
+            "selected must be contiguous I32 [top_blocks, tokens]");
+    const std::int32_t tokens = selected.ne[1];
+    const std::int32_t stride = selected.ne[0];
+    require(tokens <= kKvStreamMaxTokens, "a resolved call has at most 16 queries");
+    require(map.slots >= kv_stream_single_column_slots(stride, tokens),
+            "the pool cannot hold the blocks of one call");
+    require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
+                counts.ne[0] == tokens,
+            "counts must be contiguous I32 [tokens]");
+    require(first_position.dtype == DType::I32 && first_position.data != nullptr,
+            "first_position must be a device I32 word");
+    require(hot.base != nullptr && hot.table != nullptr && hot.record_bytes % 16 == 0 &&
+                hot.plane_count > 0 && hot.plane_count <= 4 && hot.slots > 0,
+            "the hot source is incomplete");
+    const PagedKVStorageLayout layout = paged_kv_storage_layout(pool.storage, pool.head_dim);
+    require(pool.num_kv_heads > 0 && pool.block_table.data == map.table &&
+                pool.block_table.dtype == DType::I32 && pool.block_table.ne[0] == map.blocks,
+            "the pool's block table must be the map's table");
+    HotPoolPlanes out;
+    out.count = 0;
+    const auto plane = [&](const Tensor& p, std::int32_t leading, DType dtype) {
+        const std::int32_t row_bytes = leading * static_cast<std::int32_t>(dtype_size(dtype));
+        const std::int32_t bytes     = row_bytes * kKvStreamPageTokens * pool.num_kv_heads;
+        require(p.data != nullptr && p.dtype == dtype && p.is_contiguous() && p.ne[0] == leading &&
+                    p.ne[1] == kKvStreamPageTokens && p.ne[2] == pool.num_kv_heads &&
+                    p.ne[3] == map.slots,
+                "a pool plane does not match the storage or the pool");
+        require(bytes % 16 == 0, "a hot plane block must be whole 16-byte words");
+        require(out.count < hot.plane_count && hot.plane_bytes[out.count] == bytes &&
+                    hot.plane_offset[out.count] % 16 == 0 &&
+                    hot.plane_offset[out.count] + static_cast<std::uint64_t>(bytes) <=
+                        hot.record_bytes,
+                "the hot source does not match the pool's planes");
+        out.base[out.count]        = static_cast<unsigned char*>(p.data);
+        out.plane_bytes[out.count] = bytes;
+        ++out.count;
+    };
+    plane(pool.k_pages, layout.key.data_leading_extent, layout.key.data_dtype);
+    plane(pool.v_pages, layout.value.data_leading_extent, layout.value.data_dtype);
+    if (layout.key.has_scale()) {
+        plane(pool.k_scale_pages, layout.key.scale_leading_extent, layout.key.scale_dtype);
+    }
+    if (layout.value.has_scale()) {
+        plane(pool.v_scale_pages, layout.value.scale_leading_extent, layout.value.scale_dtype);
+    }
+    require(out.count == hot.plane_count, "the hot source plane count does not match the pool");
+    resolve_kernel<<<1, kResolveThreads, 0, stream>>>(
+        map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
+        static_cast<int*>(counts.data), tokens, stride, draft_columns);
+    CUDA_CHECK(cudaGetLastError());
+    copy_hot_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, hot, out);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -58,6 +58,9 @@ struct Options {
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
+    // Qwen3.8-27B QSA SSD KV tier: --hostKV-resident and --kv-ssd-dir.
+    std::uint32_t host_kv_resident_positions = 0;
+    std::string kv_ssd_dir;
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)

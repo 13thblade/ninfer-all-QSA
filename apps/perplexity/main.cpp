@@ -85,6 +85,8 @@ struct Options {
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
+    std::uint32_t host_kv_resident = 0;
+    std::string kv_ssd_dir;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
     ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
@@ -145,6 +147,7 @@ std::string usage_text() {
            "       [--ngram-hot-profile PATH] [--no-ngram-table] [--ngram-dedupe on|off]\n"
            "       [--iq1m-experts matrix|vector]\n"
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
+           "       [--hostKV-resident N|auto] [--kv-ssd-dir PATH]  (Qwen3.8-27B QSA)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first]   (LoopCD-Hidden scores every token)\n"
@@ -346,6 +349,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_host_kv_resident_option(
+                       option, out.host_kv_resident, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_kv_ssd_dir_option(
+                       option, out.kv_ssd_dir, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_kv_option(
                        option, out.loop_kv, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_depth_option(
@@ -539,6 +546,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
+    engine_options.host_kv_resident_positions    = options.host_kv_resident;
+    engine_options.kv_ssd_dir                    = options.kv_ssd_dir;
     engine_options.max_context      = options.context;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;

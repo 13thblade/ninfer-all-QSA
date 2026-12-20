@@ -26,6 +26,7 @@
 #include <numeric>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <string>
 #include <limits>
@@ -920,19 +921,48 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             plan.persistent.qsa_stream_map.size() != stream_regions) {
             throw std::logic_error("QSA KV stream planes do not match the lanes and layers");
         }
-        // The pinned host copies are the streaming RAM cost: every lane, every layer. A failure
-        // mid-allocation would surface as a bare cudaHostAlloc error, so check the budget first.
+        const bool ssd_tier = plan.host_kv_resident_positions != 0;
+        // The pinned host copies are the streaming RAM cost: every lane, every layer, except
+        // under --hostKV-resident where only layer 0 (L03) keeps its full copy and layers 1..
+        // live in the SSD tier's pinned hot pools and prefill staging.
         const std::uint64_t host_total =
-            host_bytes * static_cast<std::uint64_t>(stream_regions);
+            host_bytes * static_cast<std::uint64_t>(stream.lanes) *
+            (ssd_tier ? 1ULL : static_cast<std::uint64_t>(stream.layers));
+        const Tensor pool0_region = plan.persistent.qsa_stream_pool[0].bind(backing);
+        const PagedKVLayerView pool_template =
+            make_view(pool0_region.data, ops::kKvStreamPageTokens, slots,
+                      Tensor(nullptr, DType::I32, {static_cast<std::int32_t>(plan.stream_blocks)}));
+        ops::QsaSsdTier::Config ssd_config;
+        std::uint64_t ssd_bytes = 0;
+        if (ssd_tier) {
+            ssd_config.lanes                   = stream.lanes;
+            ssd_config.layers                  = stream.layers;
+            ssd_config.capacity                = plan.capacity;
+            ssd_config.host_resident_positions = plan.host_kv_resident_positions;
+            ssd_config.pages                   = stream.pages;
+            ssd_config.heads                   = stream.heads;
+            ssd_config.block_budget =
+                parameters.text.qsa_block_budget != 0
+                    ? parameters.text.qsa_block_budget
+                    : static_cast<std::uint32_t>(ops::kQsaTopBlocksDefault);
+            ssd_config.max_tokens = static_cast<std::uint32_t>(ops::kKvStreamMaxTokens);
+            ssd_config.directory  = plan.kv_ssd_dir;
+            ssd_config.identity   = stream.identity;
+            ssd_config.pool_template = pool_template;
+            ssd_bytes = ops::QsaSsdTier::pinned_bytes(ssd_config);
+        }
         if (const auto available = available_host_memory_bytes();
-            available && host_total > *available) {
+            available && host_total + ssd_bytes > *available) {
             throw std::runtime_error(
-                "QSA streamed KV pins " + std::to_string((host_total + (1ULL << 20) - 1) >> 20) +
+                "QSA streamed KV pins " +
+                std::to_string((host_total + ssd_bytes + (1ULL << 20) - 1) >> 20) +
                 " MiB of host memory (" + std::to_string(stream.lanes) + " lanes x " +
-                std::to_string(stream.layers) + " layers); the host has " +
+                (ssd_tier ? std::string("L03 host copy + SSD tier")
+                          : std::to_string(stream.layers) + " layers") +
+                "); the host has " +
                 std::to_string((*available + (1ULL << 20) - 1) >> 20) +
-                " MiB available. Lower --max-context or --max-concurrency, or run without "
-                "--kv-resident");
+                " MiB available. Lower --max-context, --max-concurrency, --hostKV-resident, or "
+                "run without --kv-resident");
         }
         stream.layer_states.reserve(stream_regions);
         qsa_stream_round_flags.emplace(static_cast<std::size_t>(stream.lanes) *
@@ -945,8 +975,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                           sizeof(std::uint32_t));
         for (std::uint32_t lane = 0; lane < stream.lanes; ++lane) {
             for (std::uint32_t layer = 0; layer < stream.layers; ++layer) {
-                qsa_stream_host.push_back(
-                    std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(host_bytes)));
                 const std::size_t index = static_cast<std::size_t>(lane) * stream.layers + layer;
                 const Tensor pool_region = plan.persistent.qsa_stream_pool[index].bind(backing);
                 const Tensor map_region = plan.persistent.qsa_stream_map[index].bind(backing);
@@ -955,15 +983,34 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                 map.round_flags = static_cast<std::int32_t*>(qsa_stream_round_flags->p);
                 map.lane        = lane;
                 QsaStreamLayerState layer_state{};
-                layer_state.map  = map;
-                layer_state.host = make_view(qsa_stream_host.back()->data(), kPagedKVPageSize, pages,
-                                             stream.identity);
+                layer_state.map = map;
+                if (!ssd_tier || layer == 0) {
+                    qsa_stream_host.push_back(
+                        std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(host_bytes)));
+                    layer_state.host = make_view(qsa_stream_host.back()->data(), kPagedKVPageSize,
+                                                 pages, stream.identity);
+                }
                 layer_state.pool = make_view(pool_region.data, ops::kKvStreamPageTokens, slots,
                                              Tensor(map.table, DType::I32,
                                                     {static_cast<std::int32_t>(plan.stream_blocks)}));
                 ops::kv_stream_reset(map, device.stream);
                 stream.layer_states.push_back(layer_state);
             }
+        }
+        if (ssd_tier) {
+            std::vector<ops::QsaSsdTier::LayerInit> init_layers;
+            init_layers.reserve(static_cast<std::size_t>(stream.lanes) * (stream.layers - 1));
+            for (std::uint32_t lane = 0; lane < stream.lanes; ++lane) {
+                for (std::uint32_t layer = 1; layer < stream.layers; ++layer) {
+                    const std::size_t index =
+                        static_cast<std::size_t>(lane) * stream.layers + layer;
+                    init_layers.push_back(ops::QsaSsdTier::LayerInit{
+                        lane, layer, stream.layer_states[index].pool});
+                }
+            }
+            qsa_ssd_tier = std::make_unique<ops::QsaSsdTier>(ssd_config, std::move(init_layers));
+            stream.ssd       = qsa_ssd_tier.get();
+            stream.ssd_bytes = ssd_bytes;
         }
         if (qsa_indexer_state.has_value()) {
             qsa_indexer_state->stream = &*qsa_stream_state;
@@ -1272,17 +1319,21 @@ void ProgramImpl::queue_qsa_stream_overflow_fetch() {
     if (!qsa_stream_state.has_value()) { return; }
     const qwen3_5::QsaStreamState& stream = *qsa_stream_state;
     const std::size_t words = static_cast<std::size_t>(stream.lanes) * stream.layers;
-    if (!qsa_stream_overflow_host) {
-        qsa_stream_overflow_host.emplace(words * sizeof(std::int32_t));
+    constexpr std::size_t kControlCopyWords = 16;
+    if (!qsa_stream_overflow_host ||
+        qsa_stream_overflow_host->size() < words * kControlCopyWords * sizeof(std::int32_t)) {
+        qsa_stream_overflow_host.emplace(words * kControlCopyWords * sizeof(std::int32_t));
     }
     // The resolve of the round just submitted wrote each pool's overflow word on `stream`,
     // so the copies, enqueued on the same stream, read that round's value. The round's
-    // device sync covers them.
+    // device sync covers them. The whole control block travels so the SSD tier's hot-source
+    // miss word (control[14]) is read back with the same copy.
     std::int32_t* target = static_cast<std::int32_t*>(qsa_stream_overflow_host->data());
     for (std::size_t index = 0; index < words; ++index) {
         const qwen3_5::QsaStreamLayerState& layer = stream.layer_states[index];
-        CUDA_CHECK(cudaMemcpyAsync(target + index, layer.map.control + 3, sizeof(std::int32_t),
-                                   cudaMemcpyDeviceToHost, device.stream));
+        CUDA_CHECK(cudaMemcpyAsync(target + index * kControlCopyWords, layer.map.control,
+                                   kControlCopyWords * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                   device.stream));
     }
 }
 
@@ -1290,13 +1341,22 @@ void ProgramImpl::check_qsa_stream_overflow() {
     qsa_stream_overflow_mask = 0;
     if (!qsa_stream_state.has_value() || !qsa_stream_overflow_host) { return; }
     const qwen3_5::QsaStreamState& stream = *qsa_stream_state;
+    constexpr std::size_t kControlCopyWords = 16;
     const std::int32_t* words = static_cast<const std::int32_t*>(qsa_stream_overflow_host->data());
     for (std::uint32_t lane = 0;
          lane < stream.lanes && lane < kQsaStreamLaneMaskBits; ++lane) {
-        const std::int32_t* lane_words =
-            words + static_cast<std::size_t>(lane) * stream.layers;
+        const std::int32_t* lane_controls =
+            words + static_cast<std::size_t>(lane) * stream.layers * kControlCopyWords;
+        std::vector<std::int32_t> lane_words(stream.layers, 0);
         std::int32_t worst = 0;
         for (std::uint32_t layer = 0; layer < stream.layers; ++layer) {
+            lane_words[layer] = lane_controls[layer * kControlCopyWords + 3];
+            if (lane_controls[layer * kControlCopyWords + 14] != 0) {
+                throw std::runtime_error(
+                    "QSA SSD tier: a block resolved by lane " + std::to_string(lane) +
+                    " layer " + std::to_string(layer) +
+                    " was missing from the pinned hot pool; the prefetch did not land");
+            }
             worst = qsa_stream_worst_code(worst, lane_words[layer]);
         }
         if (worst != 0) {
@@ -1306,7 +1366,7 @@ void ProgramImpl::check_qsa_stream_overflow() {
             stats.qsa_stream_max_overflow_code = qsa_stream_worst_code(
                 static_cast<std::int32_t>(stats.qsa_stream_max_overflow_code), worst);
         }
-        if (!fold_qsa_stream_lane(lane_words, stream.layers, lane,
+        if (!fold_qsa_stream_lane(lane_words.data(), stream.layers, lane,
                                   qsa_stream_overflow_mask)) {
             // Column 0 is dirty: no in-place degradation can return a correct token. Read back
             // the offending layer's counters on the way out — the round is already synchronized,
@@ -1331,12 +1391,27 @@ void ProgramImpl::check_qsa_stream_overflow() {
                 "); raise --kv-resident to widen the pool");
         }
     }
+    if (stream.ssd != nullptr) { stream.ssd->check_errors(); }
 }
 
 ProgramImpl::~ProgramImpl() noexcept {
     for (std::size_t rank = 0; rank < transfer_streams.size(); ++rank) {
         (void)ninfer::wait_for_stream(transfer_streams[rank]);
         (void)ninfer::wait_for_stream(compute_streams[rank]);
+    }
+    if (qsa_ssd_tier) {
+        try {
+            const ops::QsaSsdTier::Stats s = qsa_ssd_tier->stats();
+            std::fprintf(stderr,
+                         "qsa-ssd | prefetch requests %llu blocks %llu hits %llu | "
+                         "flushed %llu | evictions %llu | prefetch %.2f ms\n",
+                         static_cast<unsigned long long>(s.prefetch_requests),
+                         static_cast<unsigned long long>(s.prefetch_blocks),
+                         static_cast<unsigned long long>(s.prefetch_hits),
+                         static_cast<unsigned long long>(s.flushed_blocks),
+                         static_cast<unsigned long long>(s.evictions),
+                         static_cast<double>(s.prefetch_ns) / 1e6);
+        } catch (...) {}
     }
 }
 
@@ -1610,7 +1685,8 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_mtp_payload_bytes         = mtp_kv_payload_bytes;
     if (qsa_stream_state.has_value()) {
         out.kv_stream_staging_bytes     = qsa_stream_state->staging_bytes;
-        out.kv_stream_host_pinned_bytes = qsa_stream_state->host_bytes;
+        out.kv_stream_host_pinned_bytes = qsa_stream_state->host_bytes +
+                                          qsa_stream_state->ssd_bytes;
     }
     out.kv_host_tier_bytes           = kv_arena ? kv_arena->host_bytes() : 0;
     out.kv_host_tier_pages           = kv_host_pages;

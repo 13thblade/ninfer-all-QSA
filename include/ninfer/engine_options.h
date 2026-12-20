@@ -611,6 +611,15 @@ struct EngineOptions {
     // host/disk experts use kDefaultKvResidentPositions. Explicit 0 / "all" keeps
     // everything resident; under QSA the widest verification must be <= 15 drafts.
     std::optional<std::uint32_t> kv_resident_positions;
+    // Qwen3.8-27B under --qwen38-27b-qsa with a streaming --kv-resident window: positions of
+    // each (lane, full-attention layer from L07 on) pinned host hot pool in front of the
+    // per-layer SSD KV files. Zero keeps the SSD tier off (every layer uses its pinned host
+    // copy as before). Requires --kv-resident, BF16 KV, and no context cache. "auto" selects
+    // the default 32768 positions.
+    std::uint32_t host_kv_resident_positions = 0;
+    // Directory of the SSD tier's per-(lane, layer) KV files; empty selects
+    // /var/tmp/ninfer-kv-ssd. It must be on a disk filesystem (not tmpfs).
+    std::string kv_ssd_dir;
     std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
     // Past the model's native window (max_position_embeddings), up to four times it: positions run
     // unscaled RoPE, or with rope_yarn the whole window takes Qwen's YaRN at factor

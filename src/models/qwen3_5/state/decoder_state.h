@@ -4,6 +4,7 @@
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 #include "ninfer/ops/kv_stream.h"
+#include "ninfer/ops/qsa_ssd_kv.h"
 
 #include <array>
 #include <cstddef>
@@ -137,10 +138,15 @@ struct QsaStreamState {
     // on every release, and a fresh tenure's generation never equals the staged one.
     std::vector<std::uint64_t> lane_generation;
     std::uint64_t staged_generation = 0;
-    // Host pinned (every lane, every layer) and device staging bytes, reported
-    // at startup.
+    // The SSD tier (--hostKV-resident): layers 1.. (L07 on) keep their authoritative KV in
+    // per-(lane, layer) SSD files behind a pinned host hot pool; layer 0 (L03) keeps the
+    // original pinned host copy. Null when the tier is off (every layer uses its host copy).
+    ops::QsaSsdTier* ssd = nullptr;
+    // Host pinned (layer 0, every lane) and device staging bytes, reported at startup.
+    // ssd_bytes is the tier's pinned hot pools, maps, prefill staging and mailboxes.
     std::uint64_t host_bytes    = 0;
     std::uint64_t staging_bytes = 0;
+    std::uint64_t ssd_bytes     = 0;
 };
 
 struct DecoderStateSpec {
