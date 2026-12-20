@@ -1009,8 +1009,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // --qsa-lookahead: the pending selection planes (one selected [block_budget, part width]
         // and counts [part width] per call part) are allocated once per pass at the first
         // preparing layer and held until the pass ends (TextContext::qsa_lookahead_prepare).
-        // The parts' widths sum to `last`, every plane is 256-byte aligned and a call has at
-        // most kMaximumPrefillSegments parts, so one conservative block covers them all.
+        // The parts' widths sum to `last`, and each of the at most kMaximumPrefillSegments
+        // parts may pad two planes to the 256-byte alignment, so the block covers the words plus
+        // that worst-case padding.
         if (plan.qsa && qsa_lookahead_requested()) {
             for (const auto& block : parameters.text.layers) {
                 const auto* attention =
@@ -1020,7 +1021,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     static_cast<std::size_t>(attention->qsa->block_budget) *
                         static_cast<std::size_t>(last) +
                     static_cast<std::size_t>(last);
-                (void)layout.alloc_bytes(words * sizeof(std::int32_t) + 4096);
+                (void)layout.alloc_bytes(words * sizeof(std::int32_t) +
+                                         execution::kMaximumPrefillSegments * 512 + 4096);
                 break;
             }
         }
