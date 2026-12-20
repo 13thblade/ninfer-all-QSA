@@ -69,6 +69,16 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
+// NINFER_QSA_LOOKAHEAD=1: the indexer of every full-attention layer after the first runs at
+// the end of the previous full-attention layer, three layers early (TextContext::
+// qsa_lookahead_prepare). Unset, empty, "0", "false" and "off" keep the indexer in place.
+bool qsa_lookahead_requested() {
+    const char* setting = std::getenv("NINFER_QSA_LOOKAHEAD");
+    if (setting == nullptr || setting[0] == '\0') { return false; }
+    return std::strcmp(setting, "0") != 0 && std::strcmp(setting, "false") != 0 &&
+           std::strcmp(setting, "off") != 0;
+}
+
 void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stream) {
     if (source == nullptr || destination.dtype != DType::I32 || !destination.is_contiguous() ||
         destination.data == nullptr) {
@@ -1897,6 +1907,221 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     loop_output_finish(update, x);
 }
 
+bool TextContext::qsa_dense_prefill(Phase phase) const noexcept {
+    if (phase != Phase::Prefill) { return false; }
+    if (qsa_prefill_) { return false; }
+    const char* setting = std::getenv("NINFER_QSA_DENSE_PREFILL");
+    return setting == nullptr || std::strcmp(setting, "0") != 0;
+}
+
+std::vector<TextContext::QsaCallPart> TextContext::qsa_call_parts(std::int32_t total) const {
+    std::vector<QsaCallPart> parts;
+    if (!active_segments_.empty()) {
+        parts.reserve(active_segments_.size());
+        for (const SegmentBinding& segment : active_segments_) {
+            parts.push_back(QsaCallPart{segment.column, segment.columns});
+        }
+    } else if (active_sequence_batch_ != 0) {
+        const std::int32_t width = active_sequence_width_;
+        if (width <= 0 || width * active_sequence_batch_ != total) {
+            throw std::logic_error(
+                "QSA sequence batch binding does not match the aggregate columns");
+        }
+        for (std::int32_t row = 0; row < active_sequence_batch_; ++row) {
+            parts.push_back(QsaCallPart{row * width, width});
+        }
+    } else {
+        parts.push_back(QsaCallPart{0, total});
+    }
+    return parts;
+}
+
+void TextContext::qsa_indexer_append_select(
+    const QsaIndexerParameters& qsa, const Tensor& hidden, InputBasis basis,
+    const Tensor& call_positions, const Tensor& rope_positions, std::int32_t part_column,
+    std::int32_t width, std::uint32_t lane, int full_attention_index, Phase phase,
+    bool dense_prefill, Tensor* selected, Tensor* counts, cudaStream_t stream) {
+    // Everything allocated here is transient: a lookahead preparation's selection planes were
+    // allocated by the caller before this scope opened, so they outlive the call.
+    auto scope = work_.scope();
+    if (qsa_indexer_->lane_states.empty() || lane >= qsa_indexer_->lanes) {
+        throw std::logic_error("QSA sparse attention part names an unknown lane");
+    }
+    const std::uint32_t layers = qsa_indexer_->lane_states[0].layers.size();
+    if (layers == 0 || static_cast<std::uint32_t>(full_attention_index) >= layers) {
+        throw std::logic_error("QSA sparse attention layer is outside the indexer state");
+    }
+    qwen3_5::QsaIndexerLaneState& lane_state = qsa_indexer_->lane_states[lane];
+    qwen3_5::QsaIndexerLayerState& state     = lane_state.layers[full_attention_index];
+    const std::int32_t T = hidden.ne[1];
+    const std::int32_t W = width;
+    const auto query_rows  = static_cast<std::int32_t>(qsa.query_rows);
+    const auto key_rows    = static_cast<std::int32_t>(qsa.key_rows);
+    constexpr std::size_t kElement  = 2; // BF16
+    const std::size_t pitch         = static_cast<std::size_t>(query_rows + key_rows) * kElement;
+    const std::size_t query_bytes   = static_cast<std::size_t>(query_rows) * kElement;
+    const std::size_t key_bytes     = static_cast<std::size_t>(key_rows) * kElement;
+    const Tensor* pre_norm = qsa.key_pre_norm ? &*qsa.key_pre_norm : nullptr;
+    const ops::QsaIndexerWeights weights{&qsa.query_norm, &qsa.key_norm, pre_norm};
+    // A width above one on the verify phase is a speculative verification. Its
+    // projection is staged in a persistent plane at a stable address for the
+    // captured graph, and its tail in a scratch copy: the draft columns may be
+    // rejected, so the live tail must stay at the pre-verification frontier until
+    // commit() replays the accepted prefix.
+    const bool verifying = phase == Phase::Verify && W > 1;
+    // A verification's columns are text tokens (three equal axes) and its tail is a
+    // scratch copy, so it must not touch the persistent tail axis plane. Every other
+    // call maintains tail_axes: text writes three equal axes (exactly the scalar
+    // rotation), while an image/video prompt writes distinct t/h/w. Blocks that
+    // start inside the previous call's tail read those axes back.
+    ops::QsaIndexerPositions indexer_positions{};
+    // A multimodal part's 3-axis positions, held in the loop-body scope so its address stays
+    // valid for the append/select calls below (declare it outside the inner block; a Tensor
+    // scoped to the block would dangle and the indexer would read reused stack memory).
+    Tensor part_rope;
+    if (!verifying) {
+        if (rope_positions.ne[1] == 3) {
+            if (rope_positions.ne[0] != T || rope_positions.ne[2] != 1 ||
+                rope_positions.ne[3] != 1) {
+                throw std::logic_error(
+                    "QSA sparse attention 3-D RoPE positions do not match the call width");
+            }
+            part_rope = rope_positions.slice(0, part_column, W);
+            indexer_positions.rope_positions = &part_rope;
+        }
+        indexer_positions.tail_axes = &state.tail_axes;
+    }
+    // `view` requires the element count to stay put; the Op needs a one-element I32
+    // device word pointing at the part's first position, not a reshape of the whole
+    // span.
+    const Tensor first(call_positions.data, DType::I32, {1});
+    // The indexer's query and key rows of the normalized residual, one buffer, query
+    // first: each projection rotates its input when its matrix is stored in the
+    // rotated basis, as the layer's own attention projection does from the same
+    // `hidden`.
+    Tensor index;
+    Tensor* append_tail = &state.tail;
+    if (verifying) {
+        if (qsa_indexer_->record_width < static_cast<std::uint32_t>(W)) {
+            throw std::logic_error("QSA sparse attention verification exceeds its record width");
+        }
+        // The (lane, layer)'s record region, layer-major over the lanes.
+        const std::int32_t region = static_cast<std::int32_t>(
+            (static_cast<std::uint64_t>(lane) * static_cast<std::uint64_t>(layers) +
+             static_cast<std::uint64_t>(full_attention_index)) *
+            static_cast<std::uint64_t>(qsa_indexer_->record_width));
+        index = qsa_indexer_->records.slice(1, region, W);
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::byte*>(qsa_indexer_->first_position.data) +
+                lane * sizeof(std::int32_t),
+            first.data, sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(state.tail_scratch.data, state.tail.data,
+                                   state.tail.bytes(), cudaMemcpyDeviceToDevice, stream));
+        append_tail = &state.tail_scratch;
+    } else {
+        index = workspace::matrix(work_, DType::BF16, query_rows + key_rows, W);
+    }
+    // ops::linear requires a contiguous destination, so the two projections land in
+    // their own planes before being staged into the indexer's column-major
+    // [query_rows + key_rows, tokens] layout, query rows first.
+    Tensor index_query = workspace::matrix(work_, DType::BF16, query_rows, W);
+    Tensor index_key   = workspace::matrix(work_, DType::BF16, key_rows, W);
+    ops::linear(rotated_input(hidden.slice(1, part_column, W), qsa.query.hadamard_signs,
+                              work_, stream, basis),
+                qsa.query.weight, index_query, qsa.query.policy, work_, stream);
+    ops::linear(rotated_input(hidden.slice(1, part_column, W), qsa.key.hadamard_signs,
+                              work_, stream, basis),
+                qsa.key.weight, index_key, qsa.key.policy, work_, stream);
+    CUDA_CHECK(cudaMemcpy2DAsync(index.data, pitch, index_query.data, query_bytes,
+                                 query_bytes, static_cast<std::size_t>(W),
+                                 cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(index.data) + query_bytes, pitch,
+                                 index_key.data, key_bytes, key_bytes,
+                                 static_cast<std::size_t>(W), cudaMemcpyDeviceToDevice,
+                                 stream));
+    // Unconditional on both routes: append pools this part's indexer keys into the
+    // lane's persistent state, which every later decode/verify selection scores
+    // against. Skipping it for a dense prefill would leave the prompt's blocks
+    // without scores.
+    //
+    // The rope is the trunk's plan, deliberately: the indexer rotates with the model's
+    // own frequencies and YaRN scale (Prefrontal-AI's qsa.py), never a schedule of its
+    // own, so --rope-yarn / --rope-yarn-factor reach both paths alike.
+    ops::qsa_indexer_append(index, first, weights, config_.rms_norm_eps, rope_yarn_,
+                            state.pooled, *append_tail, stream, indexer_positions);
+    if (!dense_prefill) {
+        if (selected == nullptr || counts == nullptr) {
+            throw std::logic_error("QSA indexer selection planes are missing");
+        }
+        ops::qsa_indexer_select(index, first, weights, config_.rms_norm_eps, rope_yarn_,
+                                state.pooled, work_, *selected, *counts, stream,
+                                indexer_positions, static_cast<std::int32_t>(qsa.block_budget));
+    }
+}
+
+void TextContext::qsa_lookahead_prepare(const BlockParameters& target, int target_full_index,
+                                        const Tensor& x, Phase phase) {
+    const auto& p = std::get<AttentionParameters>(target.mixer);
+    if (!p.qsa.has_value()) {
+        throw std::logic_error("QSA lookahead target layer has no indexer");
+    }
+    const QsaIndexerParameters& qsa      = *p.qsa;
+    cudaStream_t stream                  = ctx_.stream;
+    const std::int32_t T                 = x.ne[1];
+    const std::vector<QsaCallPart> parts = qsa_call_parts(T);
+    if (qsa_indexer_ == nullptr || qsa_indexer_->lane_states.empty() ||
+        sequence_lanes_.size() != parts.size()) {
+        throw std::logic_error("QSA lookahead call is missing a lane");
+    }
+    const bool dense_prefill = qsa_dense_prefill(phase);
+    const Tensor& cache_positions =
+        active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
+    const Tensor& rope_positions =
+        active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
+    const Tensor flat_positions = cache_positions.view({T});
+    Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+    // The target layer's indexer reads the residual normalized by that layer's own input norm
+    // (and its projection's Hadamard rotation), exactly as attn_mix prepares it for run_qsa.
+    const Tensor& input_signs = projection_signs(p.projection);
+    const InputBasis basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
+    // The selection planes are allocated before the scratch scope opens: they outlive this
+    // call until the target layer consumes them three layers later, and every preparing layer
+    // of the pass reuses them (a pass's call keeps its parts and widths throughout).
+    qsa_lookahead_pending_.target_full_index = -1;
+    qsa_lookahead_pending_.total             = T;
+    qsa_lookahead_pending_.dense_prefill     = dense_prefill;
+    if (!dense_prefill && qsa_lookahead_pending_.selected.size() != parts.size()) {
+        qsa_lookahead_pending_.selected.clear();
+        qsa_lookahead_pending_.counts.clear();
+        qsa_lookahead_pending_.selected.reserve(parts.size());
+        qsa_lookahead_pending_.counts.reserve(parts.size());
+        for (const QsaCallPart& part : parts) {
+            qsa_lookahead_pending_.selected.push_back(workspace::matrix(
+                work_, DType::I32, static_cast<std::int32_t>(qsa.block_budget), part.width));
+            qsa_lookahead_pending_.counts.push_back(
+                workspace::vector(work_, DType::I32, part.width));
+        }
+    }
+    auto scope = work_.scope();
+    Tensor h   = workspace::matrix(work_, DType::BF16, dimension(config_.hidden_size), T);
+    if (basis == InputBasis::Rotated) {
+        ops::rmsnorm_hadamard(x, target.input_norm, config_.rms_norm_eps, true, input_signs, h,
+                              stream, nullptr, false);
+    } else {
+        ops::rmsnorm(x, target.input_norm, config_.rms_norm_eps, true, h, stream);
+    }
+    for (std::size_t part_index = 0; part_index < parts.size(); ++part_index) {
+        const QsaCallPart& part     = parts[part_index];
+        const Tensor call_positions = flat_positions.slice(0, part.column, part.width);
+        qsa_indexer_append_select(
+            qsa, h, basis, call_positions, rope_for_op, part.column, part.width,
+            sequence_lanes_[part_index], target_full_index, phase, dense_prefill,
+            dense_prefill ? nullptr : &qsa_lookahead_pending_.selected[part_index],
+            dense_prefill ? nullptr : &qsa_lookahead_pending_.counts[part_index], stream);
+    }
+    qsa_lookahead_pending_.target_full_index = target_full_index;
+}
+
 void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden, InputBasis basis,
                           const Tensor& qn, const Tensor& kn, const Tensor& value,
                           const Tensor& attention, const Tensor& positions,
@@ -1917,28 +2142,7 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
     const Tensor flat_positions = positions.view({T});
     // The call's parts in part order: one per segment of a batched prefill, one per
     // row of a decode/verify batch, or the whole call for a single-sequence prefill.
-    struct Part {
-        std::int32_t column = 0;
-        std::int32_t width  = 0;
-    };
-    std::vector<Part> parts;
-    if (!active_segments_.empty()) {
-        parts.reserve(active_segments_.size());
-        for (const SegmentBinding& segment : active_segments_) {
-            parts.push_back(Part{segment.column, segment.columns});
-        }
-    } else if (active_sequence_batch_ != 0) {
-        const std::int32_t width = active_sequence_width_;
-        if (width <= 0 || width * active_sequence_batch_ != T) {
-            throw std::logic_error(
-                "QSA sequence batch binding does not match the aggregate columns");
-        }
-        for (std::int32_t row = 0; row < active_sequence_batch_; ++row) {
-            parts.push_back(Part{row * width, width});
-        }
-    } else {
-        parts.push_back(Part{0, T});
-    }
+    const std::vector<QsaCallPart> parts = qsa_call_parts(T);
     // The sparse branch's binding: one lane per part, and a row-bound KV view per
     // part where the caller supplied them (a single-sequence call falls back to the
     // view the constructor took).
@@ -1950,121 +2154,60 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
     if (layers == 0 || static_cast<std::uint32_t>(full_attention_index) >= layers) {
         throw std::logic_error("QSA sparse attention layer is outside the indexer state");
     }
-    const auto query_rows  = static_cast<std::int32_t>(qsa.query_rows);
-    const auto key_rows    = static_cast<std::int32_t>(qsa.key_rows);
-    constexpr std::size_t kElement  = 2; // BF16
-    const std::size_t pitch         = static_cast<std::size_t>(query_rows + key_rows) * kElement;
-    const std::size_t query_bytes   = static_cast<std::size_t>(query_rows) * kElement;
-    const std::size_t key_bytes     = static_cast<std::size_t>(key_rows) * kElement;
-    const Tensor* pre_norm = qsa.key_pre_norm ? &*qsa.key_pre_norm : nullptr;
-    const ops::QsaIndexerWeights weights{&qsa.query_norm, &qsa.key_norm, pre_norm};
     const float scale =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim)));
     qwen3_5::QsaStreamState* qsa_stream = qsa_indexer_->stream;
     // --qsa-prefill forces sparse prefill; otherwise NINFER_QSA_DENSE_PREFILL=0 keeps its legacy
     // meaning of "not dense". The default (no flag, no env) keeps prefill dense.
-    const bool dense_prefill_opt = [this] {
-        if (qsa_prefill_) { return false; }
-        const char* setting = std::getenv("NINFER_QSA_DENSE_PREFILL");
-        return setting == nullptr || std::strcmp(setting, "0") != 0;
-    }();
-    // `dense` is only the throughput trade: skip the indexer's selection and read the layer's
-    // whole KV once. It carries no route guard, because the prefill route below is gated on the
-    // phase and neither branch reads the decode pool; the preconditions it might look like it
-    // has are invariants instead -- attn_mix rejects a call without an execution envelope before
-    // run_qsa, and flat_positions is a contiguous 1-D view, which the dense Op validates itself.
-    const bool dense_prefill = phase == Phase::Prefill && dense_prefill_opt;
+    const bool dense_prefill = qsa_dense_prefill(phase);
+    // --qsa-lookahead: the selection the previous full-attention layer's end prepared
+    // (qsa_lookahead_prepare) is consumed here instead of running the indexer in place. The
+    // first full-attention layer has none and keeps the in-place route.
+    const bool prepared = qsa_lookahead_ &&
+                          qsa_lookahead_pending_.target_full_index == full_attention_index &&
+                          qsa_lookahead_pending_.total == T;
 
     for (std::size_t part_index = 0; part_index < parts.size(); ++part_index) {
-        const Part& part    = parts[part_index];
-        const std::int32_t W = part.width;
+        const QsaCallPart& part  = parts[part_index];
+        const std::int32_t W     = part.width;
         const std::uint32_t lane = sequence_lanes_[part_index];
         if (lane >= qsa_indexer_->lanes) {
             throw std::logic_error("QSA sparse attention part names an unknown lane");
         }
-        qwen3_5::QsaIndexerLaneState& lane_state = qsa_indexer_->lane_states[lane];
-        qwen3_5::QsaIndexerLayerState& state     = lane_state.layers[full_attention_index];
         Tensor q_span = qn.slice(2, part.column, W);
         Tensor k_span = kn.slice(2, part.column, W);
         Tensor v_span = value.slice(2, part.column, W);
         Tensor a_span = attention.slice(2, part.column, W);
         const Tensor call_positions = flat_positions.slice(0, part.column, W);
-        // A width above one on the verify phase is a speculative verification. Its
-        // projection is staged in a persistent plane at a stable address for the
-        // captured graph, and its tail in a scratch copy: the draft columns may be
-        // rejected, so the live tail must stay at the pre-verification frontier until
-        // commit() replays the accepted prefix.
-        const bool verifying = phase == Phase::Verify && W > 1;
-        // A verification's columns are text tokens (three equal axes) and its tail is a
-        // scratch copy, so it must not touch the persistent tail axis plane. Every other
-        // call maintains tail_axes: text writes three equal axes (exactly the scalar
-        // rotation), while an image/video prompt writes distinct t/h/w. Blocks that
-        // start inside the previous call's tail read those axes back.
-        ops::QsaIndexerPositions indexer_positions{};
-        // A multimodal part's 3-axis positions, held in the loop-body scope so its address stays
-        // valid for the append/select calls below (declare it outside the inner block; a Tensor
-        // scoped to the block would dangle and the indexer would read reused stack memory).
-        Tensor part_rope;
-        if (!verifying) {
-            if (rope_positions.ne[1] == 3) {
-                if (rope_positions.ne[0] != T || rope_positions.ne[2] != 1 ||
-                    rope_positions.ne[3] != 1) {
-                    throw std::logic_error(
-                        "QSA sparse attention 3-D RoPE positions do not match the call width");
-                }
-                part_rope = rope_positions.slice(0, part.column, W);
-                indexer_positions.rope_positions = &part_rope;
-            }
-            indexer_positions.tail_axes = &state.tail_axes;
-        }
         // `view` requires the element count to stay put; the Op needs a one-element I32
         // device word pointing at the part's first position, not a reshape of the whole
         // span.
         const Tensor first(call_positions.data, DType::I32, {1});
-        // The indexer's query and key rows of the normalized residual, one buffer, query
-        // first: each projection rotates its input when its matrix is stored in the
-        // rotated basis, as the layer's own attention projection does from the same
-        // `hidden`.
-        Tensor index;
-        Tensor* append_tail = &state.tail;
-        if (verifying) {
-            if (qsa_indexer_->record_width < static_cast<std::uint32_t>(W)) {
-                throw std::logic_error("QSA sparse attention verification exceeds its record width");
+        const bool verifying = phase == Phase::Verify && W > 1;
+        auto scope = work_.scope();
+        Tensor selected{};
+        Tensor counts{};
+        if (!prepared) {
+            // The indexer runs at the layer itself: its query and key rows of the normalized
+            // residual, the pool append, and (unless a dense prefill) the block selection.
+            if (!dense_prefill) {
+                selected = workspace::matrix(work_, DType::I32,
+                                             static_cast<std::int32_t>(qsa.block_budget), W);
+                counts = workspace::vector(work_, DType::I32, W);
             }
-            // The (lane, layer)'s record region, layer-major over the lanes.
-            const std::int32_t region = static_cast<std::int32_t>(
-                (static_cast<std::uint64_t>(lane) * static_cast<std::uint64_t>(layers) +
-                 static_cast<std::uint64_t>(full_attention_index)) *
-                static_cast<std::uint64_t>(qsa_indexer_->record_width));
-            index = qsa_indexer_->records.slice(1, region, W);
-            CUDA_CHECK(cudaMemcpyAsync(
-                static_cast<std::byte*>(qsa_indexer_->first_position.data) +
-                    lane * sizeof(std::int32_t),
-                first.data, sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(state.tail_scratch.data, state.tail.data,
-                                       state.tail.bytes(), cudaMemcpyDeviceToDevice, stream));
-            append_tail = &state.tail_scratch;
-        } else {
-            index = workspace::matrix(work_, DType::BF16, query_rows + key_rows, W);
+            qsa_indexer_append_select(qsa, hidden, basis, call_positions, rope_positions,
+                                      part.column, W, lane, full_attention_index, phase,
+                                      dense_prefill, dense_prefill ? nullptr : &selected,
+                                      dense_prefill ? nullptr : &counts, stream);
+        } else if (!dense_prefill) {
+            // The selection the previous full-attention layer prepared for this one.
+            if (qsa_lookahead_pending_.selected.size() != parts.size() ||
+                qsa_lookahead_pending_.counts.size() != parts.size()) {
+                throw std::logic_error("QSA lookahead selection does not match the call's parts");
+            }
+            selected = qsa_lookahead_pending_.selected[part_index];
+            counts   = qsa_lookahead_pending_.counts[part_index];
         }
-        // ops::linear requires a contiguous destination, so the two projections land in
-        // their own planes before being staged into the indexer's column-major
-        // [query_rows + key_rows, tokens] layout, query rows first.
-        Tensor index_query = workspace::matrix(work_, DType::BF16, query_rows, W);
-        Tensor index_key   = workspace::matrix(work_, DType::BF16, key_rows, W);
-        ops::linear(rotated_input(hidden.slice(1, part.column, W), qsa.query.hadamard_signs,
-                                  work_, stream, basis),
-                    qsa.query.weight, index_query, qsa.query.policy, work_, stream);
-        ops::linear(rotated_input(hidden.slice(1, part.column, W), qsa.key.hadamard_signs,
-                                  work_, stream, basis),
-                    qsa.key.weight, index_key, qsa.key.policy, work_, stream);
-        CUDA_CHECK(cudaMemcpy2DAsync(index.data, pitch, index_query.data, query_bytes,
-                                     query_bytes, static_cast<std::size_t>(W),
-                                     cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(index.data) + query_bytes, pitch,
-                                     index_key.data, key_bytes, key_bytes,
-                                     static_cast<std::size_t>(W), cudaMemcpyDeviceToDevice,
-                                     stream));
         // The part's K/V rows enter the lane's cache before the sparse attention reads
         // them, as the dense branch's fused append does. Under --kv-resident the pinned
         // host copy is the ONLY authoritative one: the device text-KV pool holds a
@@ -2083,16 +2226,6 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
             layer = view.layer_view(static_cast<std::uint32_t>(full_attention_index));
             ops::kv_cache_append(k_span, v_span, call_positions, layer, stream);
         }
-        // Unconditional on both routes: append pools this part's indexer keys into the
-        // lane's persistent state, which every later decode/verify selection scores
-        // against. Skipping it for a dense prefill would leave the prompt's blocks
-        // without scores.
-        //
-        // The rope is the trunk's plan, deliberately: the indexer rotates with the model's
-        // own frequencies and YaRN scale (Prefrontal-AI's qsa.py), never a schedule of its
-        // own, so --rope-yarn / --rope-yarn-factor reach both paths alike.
-        ops::qsa_indexer_append(index, first, weights, config_.rms_norm_eps, rope_yarn_,
-                                state.pooled, *append_tail, stream, indexer_positions);
 
         // A wide prefill already has this layer's COMPLETE KV in `read`: either the fully
         // resident layer view or the staging copy that stage() filled from the pinned
@@ -2106,21 +2239,6 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
         // axes in `indexer_positions`; the dense Op only needs the single-axis causal
         // positions, which are the same `cache_positions` the dense branch passes when
         // QSA is off.
-        auto scope = work_.scope();
-        Tensor selected{};
-        Tensor counts{};
-        // A prefill reads committed prompt columns, so it never shares the streamed pool: the
-        // pool's fallback withholds draft columns, which a prefill does not have. Reading the
-        // staged layer keeps every prefill column complete, and the pool then serves only decode
-        // and verification, where a column really is a draft.
-        if (!dense_prefill) {
-            selected =
-                workspace::matrix(work_, DType::I32, static_cast<std::int32_t>(qsa.block_budget), W);
-            counts = workspace::vector(work_, DType::I32, W);
-            ops::qsa_indexer_select(index, first, weights, config_.rms_norm_eps, rope_yarn_,
-                                    state.pooled, work_, selected, counts, stream,
-                                    indexer_positions, static_cast<std::int32_t>(qsa.block_budget));
-        }
         PagedKVLayerView read = layer;
         bool wide_stream_call = false;
         std::int32_t first_host = 0;
@@ -3021,6 +3139,10 @@ template <class Tap>
 void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& tap) {
     const bool prefill      = ph == Phase::Prefill;
     const std::uint32_t end = parameters_.text.stage_end(stage);
+    // --qsa-lookahead (NINFER_QSA_LOOKAHEAD=1): off unless the QSA indexer is bound; a pass
+    // never carries a pending selection over from an earlier one.
+    qsa_lookahead_         = qsa_indexer_ != nullptr && qsa_lookahead_requested();
+    qsa_lookahead_pending_ = {};
     // The adapters' measures start from the residual the stage receives.
     steer(ops::SteerResidualStep::Measure, 0, -1, x);
     // A one-column pass guesses each MoE layer's experts from the residual before the layer.
@@ -3119,6 +3241,27 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
             }
             if constexpr (Tap::enabled) {
                 tap.capture_layer(static_cast<int>(layer), x, ctx_.stream);
+            }
+            if (qsa_lookahead_ && full) {
+                // --qsa-lookahead: the next full-attention layer's indexer runs here, on this
+                // layer's output residual, before the three GDN layers that separate them.
+                std::uint32_t target_layer = end;
+                for (std::uint32_t next = layer + 1; next < end; ++next) {
+                    if (config_.layer_types[next] == MixerKind::FullAttention) {
+                        target_layer = next;
+                        break;
+                    }
+                }
+                if (target_layer < end) {
+                    const auto& target_block = parameters_.text.layers[target_layer];
+                    const auto* target_attention =
+                        std::get_if<AttentionParameters>(&target_block.mixer);
+                    if (target_attention != nullptr && target_attention->qsa.has_value()) {
+                        qsa_lookahead_prepare(
+                            target_block,
+                            dimension(config_.compact_layer_indices[target_layer]), x, ph);
+                    }
+                }
             }
             if (read_ahead != nullptr && layer + 1 < end) {
                 read_ahead->guess(layer + 1, x, ctx_.stream);
@@ -3890,6 +4033,11 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     if (!parameters_.text.split_execution()) {
         run_stage_layers(0, x, ph, tap);
         return;
+    }
+    if (qsa_indexer_ != nullptr && qsa_lookahead_requested()) {
+        throw std::logic_error(
+            "NINFER_QSA_LOOKAHEAD requires single-device execution (no tensor parallelism or "
+            "pipeline stages)");
     }
     if (stage_runtime_ == nullptr) {
         throw std::logic_error("a split model needs its stage runtime");

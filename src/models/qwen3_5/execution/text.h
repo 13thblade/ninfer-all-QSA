@@ -354,6 +354,35 @@ private:
                  const Tensor& qn, const Tensor& kn, const Tensor& value, const Tensor& attention,
                  const Tensor& positions, const Tensor& rope_positions, int full_attention_index,
                  std::int32_t total, Phase phase, cudaStream_t stream);
+    // --qsa-lookahead (NINFER_QSA_LOOKAHEAD=1): the indexer of the next full-attention layer
+    // runs at the end of the previous full-attention layer, on that layer's output residual,
+    // three layers before the target layer. `target` is the target layer's block parameters
+    // (its input norm and indexer weights); `x` is the residual after the preparing layer's
+    // block. The selection waits in workspace until the target layer's run_qsa consumes it.
+    void qsa_lookahead_prepare(const BlockParameters& target, int target_full_index, const Tensor& x,
+                               Phase phase);
+    // One part of a QSA call's columns, in part order: a segment of a batched prefill, a row of
+    // a decode/verify batch, or the whole call.
+    struct QsaCallPart {
+        std::int32_t column = 0;
+        std::int32_t width  = 0;
+    };
+    [[nodiscard]] std::vector<QsaCallPart> qsa_call_parts(std::int32_t total) const;
+    // The indexer of one call part: its query and key projections of `hidden` (the normalized
+    // residual in `basis`), the pool append, and (unless `dense_prefill`) the block selection,
+    // written into the caller's `selected` [block_budget, width] and `counts` [width] planes.
+    // The caller owns the planes so a lookahead preparation can keep them across layers; the
+    // call's own scratch is transient.
+    void qsa_indexer_append_select(const QsaIndexerParameters& qsa, const Tensor& hidden,
+                                   InputBasis basis, const Tensor& call_positions,
+                                   const Tensor& rope_positions, std::int32_t part_column,
+                                   std::int32_t width, std::uint32_t lane,
+                                   int full_attention_index, Phase phase, bool dense_prefill,
+                                   Tensor* selected, Tensor* counts, cudaStream_t stream);
+    // Whether a call of `phase` skips the indexer's selection (a dense prefill), as run_qsa
+    // decides it: --qsa-prefill forces the sparse route, NINFER_QSA_DENSE_PREFILL=0 does too,
+    // and the default keeps prefill dense.
+    [[nodiscard]] bool qsa_dense_prefill(Phase phase) const noexcept;
     // `kv_only` appends the layer's K/V rows and returns before its attention output.
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase,
                   bool kv_only = false);
@@ -619,6 +648,21 @@ private:
     // --qwen38-27b-qsa: the row-bound KV view of each part of the current sparse call, in
     // part order; empty falls back to the single-sequence view `kv_`.
     std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views_;
+    // --qsa-lookahead (NINFER_QSA_LOOKAHEAD=1, read at the start of every pass): the indexer of
+    // each full-attention layer after the first runs three layers early, at the end of the
+    // previous full-attention layer. Off by default.
+    bool qsa_lookahead_ = false;
+    // The selection prepared at the previous full-attention layer's end for the next one. The
+    // planes live in workspace from the pass's first preparation until the pass ends and every
+    // preparing layer of the pass reuses them; `target_full_index` is -1 when nothing is pending.
+    struct QsaLookaheadPending {
+        int target_full_index = -1;
+        std::int32_t total    = 0;
+        bool dense_prefill    = false;
+        std::vector<Tensor> selected;
+        std::vector<Tensor> counts;
+    };
+    QsaLookaheadPending qsa_lookahead_pending_;
     // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
     bool mtp_draft_hidden_                      = false;
     // The visit run_stage_layers is issuing when it carries low-rank updates.

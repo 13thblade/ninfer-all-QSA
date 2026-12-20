@@ -58,6 +58,16 @@ namespace {
 using execution::dimension;
 namespace workspace = execution::workspace;
 
+// NINFER_QSA_LOOKAHEAD=1 (TextContext::qsa_lookahead_prepare): the lookahead path holds one
+// selection plane per call part in the workspace from the preparing layer until the target
+// layer consumes it, so the layout reserves that block once for the pass.
+bool qsa_lookahead_requested() {
+    const char* setting = std::getenv("NINFER_QSA_LOOKAHEAD");
+    if (setting == nullptr || setting[0] == '\0') { return false; }
+    const std::string_view value(setting);
+    return value != "0" && value != "false" && value != "off";
+}
+
 // --kv-resident's "auto" is resolved exactly as upstream qwen4_exp_core.cpp:337-338
 // does: device experts keep every position resident, while host/disk experts
 // trade device KV for expert slots using the default hot window. QSA-27B has
@@ -994,6 +1004,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 const std::int32_t columns = std::min(last, execution::kLoopMixTogetherColumns);
                 (void)layout.alloc(DType::FP32, {mix_rank, columns});
                 (void)layout.alloc(DType::FP32, {columns});
+            }
+        }
+        // --qsa-lookahead: the pending selection planes (one selected [block_budget, part width]
+        // and counts [part width] per call part) are allocated once per pass at the first
+        // preparing layer and held until the pass ends (TextContext::qsa_lookahead_prepare).
+        // The parts' widths sum to `last`, every plane is 256-byte aligned and a call has at
+        // most kMaximumPrefillSegments parts, so one conservative block covers them all.
+        if (plan.qsa && qsa_lookahead_requested()) {
+            for (const auto& block : parameters.text.layers) {
+                const auto* attention =
+                    std::get_if<execution::AttentionParameters>(&block.mixer);
+                if (attention == nullptr || !attention->qsa) { continue; }
+                const std::size_t words =
+                    static_cast<std::size_t>(attention->qsa->block_budget) *
+                        static_cast<std::size_t>(last) +
+                    static_cast<std::size_t>(last);
+                (void)layout.alloc_bytes(words * sizeof(std::int32_t) + 4096);
+                break;
             }
         }
         for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
