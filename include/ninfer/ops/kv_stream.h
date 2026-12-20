@@ -56,7 +56,7 @@ struct KvStreamMap {
     std::int32_t* slot_ref     = nullptr; // [slots] the clock's reference bit
     std::int32_t* copy_block   = nullptr; // [slots + 8] a resolve's copies: block
     std::int32_t* copy_slot    = nullptr; // [slots + 8] and its slot
-    std::int32_t* copy_primary = nullptr; // [slots + 8] 1 for column 0 or a written block
+    std::int32_t* copy_primary = nullptr; // [slots + 8] 1 column 0 / 0 draft selection, 2 written block, 3 written refresh
     std::int32_t* control      = nullptr; // [16] epoch/hand/copies/overflow, counters, diagnostics
     // Shared by every (lane, layer) map: one word per lane, zeroed before each decode round.
     // resolve writes the worst overflow code of its layer here; the MTP acceptance path reads it

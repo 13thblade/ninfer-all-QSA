@@ -331,8 +331,12 @@ __global__ void __launch_bounds__(kResolveThreads)
         __syncthreads();
     }
     if (threadIdx.x < s_refreshes) {
-        m.copy_block[placed + threadIdx.x] = refresh_block[threadIdx.x];
-        m.copy_slot[placed + threadIdx.x]  = refresh_slot[threadIdx.x];
+        const int at = placed + threadIdx.x;
+        m.copy_block[at]   = refresh_block[threadIdx.x];
+        m.copy_slot[at]    = refresh_slot[threadIdx.x];
+        // 3 marks a written block refreshed in place: it is a block of [low, high] the call
+        // reads, so the hot-pool copy skips it if it is a clamped column's phantom block.
+        m.copy_primary[at] = 3;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -443,7 +447,7 @@ __global__ void __launch_bounds__(kCopyThreads)
         const long long slot = m.copy_slot[k];
         const long long hs   = *reinterpret_cast<const volatile int*>(&hot.table[b]);
         if (hs < 0 || hs >= hot.slots) {
-            if (hs < 0 && m.copy_primary[k] == 2) {
+            if (hs < 0 && (m.copy_primary[k] == 2 || m.copy_primary[k] == 3)) {
                 // A block this call's [low, high] claims it wrote but its clamped verify columns
                 // never actually wrote (positions clamp at the extent); nothing reads it.
                 continue;
