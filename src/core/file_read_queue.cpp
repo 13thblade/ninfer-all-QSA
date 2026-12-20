@@ -181,12 +181,19 @@ struct FileReadQueue::Impl {
             slot.offset = read.offset - slot.prefix;
             slot.needed = slot.prefix + read.destination.size();
             slot.requested = direct ? (slot.needed + kAlignment - 1) & ~(kAlignment - 1) : slot.needed;
-            if (direct && slot.requested > slot.capacity) {
+            // An aligned destination can be the direct-I/O target itself: no bounce buffer and
+            // no trailing memcpy. Decode hot slots and prefill run buffers are page aligned.
+            const bool aligned_direct =
+                direct && slot.prefix == 0 && slot.needed == slot.requested &&
+                (read.destination.data() != nullptr) &&
+                (reinterpret_cast<std::uintptr_t>(read.destination.data()) % kAlignment == 0);
+            if (direct && !aligned_direct && slot.requested > slot.capacity) {
                 slot.bounce.reset(static_cast<std::uint8_t*>(
                     ::operator new(slot.requested, std::align_val_t{kAlignment})));
                 slot.capacity = slot.requested;
             }
-            slot.data = direct ? slot.bounce.get() : read.destination.data();
+            slot.data = !direct ? read.destination.data()
+                                : (aligned_direct ? read.destination.data() : slot.bounce.get());
             slot.have = 0;
             slot.error = 0;
             slot.done = read.destination.empty();
@@ -330,7 +337,8 @@ struct FileReadQueue::Impl {
             }
             if (direct) {
                 for (std::size_t i = 0; i < group.size(); ++i) {
-                    if (!group[i].destination.empty()) {
+                    if (!group[i].destination.empty() &&
+                        group[i].destination.data() != slots[i].data + slots[i].prefix) {
                         std::memcpy(group[i].destination.data(), slots[i].data + slots[i].prefix,
                                     group[i].destination.size());
                     }

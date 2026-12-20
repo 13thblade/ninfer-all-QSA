@@ -1,5 +1,6 @@
-// The QSA SSD tier's host side: pinned hot pools, CLOCK residency maps, one I/O worker thread
-// that turns prefetch requests into O_DIRECT reads and drains the flush rings to the SSD files.
+// The QSA SSD tier's host side: pinned hot pools, CLOCK residency maps, reader workers that
+// turn prefetch requests into batched O_DIRECT reads, a dedicated writer that drains the flush
+// rings with coalesced writes, and the batched prefill history loader.
 #include "ninfer/ops/qsa_ssd_kv.h"
 
 #include "core/device_launch.h"
@@ -10,12 +11,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -27,8 +31,12 @@
 #if defined(__linux__)
 #    include <cerrno>
 #    include <fcntl.h>
+#    include <linux/io_uring.h>
+#    include <sys/mman.h>
 #    include <sys/stat.h>
 #    include <sys/statfs.h>
+#    include <sys/syscall.h>
+#    include <sys/uio.h>
 #    include <sys/vfs.h>
 #    include <unistd.h>
 #else
@@ -43,14 +51,21 @@ using qsa_ssd_detail::kRequestHeaderBytes;
 using qsa_ssd_detail::kRequestSlots;
 using qsa_ssd_detail::RequestSlot;
 
-constexpr std::int32_t kFlushCapacity   = 32768;
-constexpr std::size_t kAlign            = 256;
-constexpr std::size_t kFileReadDepth    = 128;
-constexpr int kAppendBatchTokens        = 64;
-constexpr int kReservedSlots            = 32; // >= ceil(kAppendBatchTokens / 4) + 1
-constexpr int kEvictGuardBlocks         = 8;  // last blocks (speculative drafts) stay resident
-constexpr std::uint32_t kMinHostPositions = 128;
-constexpr std::uint32_t kNoRefRound       = 0xFFFFFFFFu;
+constexpr std::int32_t kFlushCapacity       = 32768;
+constexpr std::size_t kAlign                = 256;
+constexpr std::size_t kFileReadDepth        = 512;
+constexpr std::size_t kPrefillMaxRunBytes   = 1u << 20;  // coalesced history read cap
+constexpr std::size_t kPrefillBufferBytes   = 64u << 20; // pageable aligned read buffer
+constexpr std::size_t kPrefillMaxReads      = 128;
+constexpr std::size_t kWriteBufferBytes     = 32u << 20; // coalesced flush write buffer
+constexpr std::size_t kWriteRingDepth       = 64;
+constexpr std::size_t kIoAlignment          = 4096;
+constexpr std::uint32_t kSlotClaimed        = 4u; // request mailbox state claimed by a reader
+constexpr int kAppendBatchTokens            = 1024;
+constexpr int kReservedSlots                = kAppendBatchTokens / 4 + 1;
+constexpr int kEvictGuardBlocks             = 8;  // last blocks (speculative drafts) stay resident
+constexpr std::uint32_t kMinHostPositions   = 128;
+constexpr std::uint32_t kNoRefRound         = 0xFFFFFFFFu;
 bool ssd_debug() {
     static const bool on = std::getenv("NINFER_QSA_SSD_DEBUG") != nullptr;
     return on;
@@ -110,6 +125,226 @@ bool pwrite_all(int fd, const void* src, std::size_t bytes, std::uint64_t offset
     }
     return true;
 }
+
+struct AlignedBuffer {
+    unsigned char* data  = nullptr;
+    std::size_t bytes    = 0;
+    AlignedBuffer()      = default;
+    explicit AlignedBuffer(std::size_t size) { allocate(size); }
+    ~AlignedBuffer() { release(); }
+    AlignedBuffer(const AlignedBuffer&)            = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+    void allocate(std::size_t size) {
+        release();
+        data = static_cast<unsigned char*>(
+            ::operator new(size, std::align_val_t{kIoAlignment}));
+        bytes = size;
+    }
+    void release() {
+        if (data != nullptr) {
+            ::operator delete(data, std::align_val_t{kIoAlignment});
+            data  = nullptr;
+            bytes = 0;
+        }
+    }
+};
+
+#if defined(__linux__)
+struct WriteOp {
+    int fd               = -1;
+    std::uint64_t offset = 0;
+    const unsigned char* src = nullptr;
+    std::size_t bytes    = 0;
+};
+
+// A small io_uring writer over the layers' O_DIRECT fds. write_all() keeps up to `depth`
+// aligned writes in flight and returns only after every submitted operation completed, so the
+// caller may reuse the source buffers immediately.
+class WriteRing {
+public:
+    explicit WriteRing(std::size_t depth) : depth_(depth) {
+        io_uring_params params{};
+        const int ring = static_cast<int>(
+            ::syscall(__NR_io_uring_setup, static_cast<unsigned>(depth), &params));
+        if (ring < 0) { return; }
+        ring_ = ring;
+        sq_bytes_ = params.sq_off.array + params.sq_entries * sizeof(unsigned);
+        cq_bytes_ = params.cq_off.cqes + params.cq_entries * sizeof(io_uring_cqe);
+        const bool shared = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        if (shared) { sq_bytes_ = std::max(sq_bytes_, cq_bytes_); }
+        const auto map = [&](std::size_t bytes, std::uint64_t offset) -> void* {
+            void* memory = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ring_,
+                                  offset);
+            return memory == MAP_FAILED ? nullptr : memory;
+        };
+        sq_map_ = map(sq_bytes_, IORING_OFF_SQ_RING);
+        if (sq_map_ == nullptr) { return; }
+        cq_map_ = shared ? sq_map_ : map(cq_bytes_, IORING_OFF_CQ_RING);
+        if (cq_map_ == nullptr) { return; }
+        entries_bytes_ = params.sq_entries * sizeof(io_uring_sqe);
+        entries_map_ = map(entries_bytes_, IORING_OFF_SQES);
+        if (entries_map_ == nullptr) { return; }
+        const auto field = [](void* base, unsigned offset) {
+            return reinterpret_cast<unsigned*>(static_cast<std::uint8_t*>(base) + offset);
+        };
+        sq_head_ = field(sq_map_, params.sq_off.head);
+        sq_tail_ = field(sq_map_, params.sq_off.tail);
+        sq_mask_ = field(sq_map_, params.sq_off.ring_mask);
+        sq_array_ = field(sq_map_, params.sq_off.array);
+        cq_head_ = field(cq_map_, params.cq_off.head);
+        cq_tail_ = field(cq_map_, params.cq_off.tail);
+        cq_mask_ = field(cq_map_, params.cq_off.ring_mask);
+        entries_ = static_cast<io_uring_sqe*>(entries_map_);
+        completions_ = reinterpret_cast<io_uring_cqe*>(
+            static_cast<std::uint8_t*>(cq_map_) + params.cq_off.cqes);
+        ready_ = true;
+    }
+    ~WriteRing() {
+#if defined(__linux__)
+        if (entries_map_ != nullptr) { ::munmap(entries_map_, entries_bytes_); }
+        if (cq_map_ != nullptr && cq_map_ != sq_map_) { ::munmap(cq_map_, cq_bytes_); }
+        if (sq_map_ != nullptr) { ::munmap(sq_map_, sq_bytes_); }
+        if (ring_ >= 0) { ::close(ring_); }
+#endif
+    }
+    WriteRing(const WriteRing&)            = delete;
+    WriteRing& operator=(const WriteRing&) = delete;
+
+    [[nodiscard]] bool ready() const noexcept { return ready_; }
+
+    bool write_all(const std::vector<WriteOp>& ops) {
+        if (ops.empty()) { return true; }
+        if (!ready_) {
+            for (const auto& op : ops) {
+                if (!pwrite_all(op.fd, op.src, op.bytes, op.offset)) { return false; }
+            }
+            return true;
+        }
+        bool all_ok = true;
+        for (std::size_t base = 0; base < ops.size(); base += depth_) {
+            const std::size_t n = std::min(depth_, ops.size() - base);
+            if (!write_batch(ops, base, n)) { all_ok = false; }
+        }
+        return all_ok;
+    }
+
+private:
+    bool flush_sq() noexcept {
+        for (;;) {
+            const unsigned head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+            const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_ACQUIRE);
+            if (head == tail) { return true; }
+            const long r = ::syscall(__NR_io_uring_enter, ring_, tail - head, 0, 0, nullptr, 0);
+            if (r >= 0 || errno == EINTR) { continue; }
+            return false;
+        }
+    }
+
+    bool write_batch(const std::vector<WriteOp>& ops, std::size_t base, std::size_t n) {
+        std::vector<std::size_t> have(n, 0);
+        std::vector<std::uint8_t> finished(n, 0);
+        std::size_t active = n;
+        bool ok = true;
+        const auto enqueue = [&](std::size_t j) {
+            const auto& op = ops[base + j];
+            const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
+            const unsigned entry = tail & *sq_mask_;
+            io_uring_sqe& sqe = entries_[entry];
+            sqe = {};
+            sqe.opcode = IORING_OP_WRITE;
+            sqe.fd = op.fd;
+            sqe.off = op.offset + have[j];
+            sqe.addr = reinterpret_cast<std::uintptr_t>(op.src + have[j]);
+            sqe.len = static_cast<unsigned>(op.bytes - have[j]);
+            sqe.user_data = j;
+            sq_array_[entry] = entry;
+            __atomic_store_n(sq_tail_, tail + 1, __ATOMIC_RELEASE);
+        };
+        const auto withdraw_unsubmitted = [&]() {
+            const unsigned consumed = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+            const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_ACQUIRE);
+            for (unsigned item = consumed; item != tail; ++item) {
+                const unsigned idx = sq_array_[item & *sq_mask_];
+                const std::size_t j = static_cast<std::size_t>(entries_[idx].user_data);
+                if (!finished[j]) {
+                    finished[j] = 1;
+                    --active;
+                }
+            }
+            __atomic_store_n(sq_tail_, consumed, __ATOMIC_RELEASE);
+            ok = false;
+        };
+        for (std::size_t j = 0; j < n; ++j) { enqueue(j); }
+        if (!flush_sq()) { withdraw_unsubmitted(); }
+        while (active > 0) {
+            for (;;) {
+                const unsigned head = __atomic_load_n(cq_head_, __ATOMIC_ACQUIRE);
+                const unsigned tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+                if (head != tail) { break; }
+                const long r = ::syscall(__NR_io_uring_enter, ring_, 0, 1,
+                                         IORING_ENTER_GETEVENTS, nullptr, 0);
+                if (r < 0 && errno != EINTR) { std::this_thread::yield(); }
+            }
+            bool need_flush = false;
+            for (;;) {
+                const unsigned head = __atomic_load_n(cq_head_, __ATOMIC_ACQUIRE);
+                const unsigned tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+                if (head == tail) { break; }
+                const auto cqe = completions_[head & *cq_mask_];
+                __atomic_store_n(cq_head_, head + 1, __ATOMIC_RELEASE);
+                const std::size_t j = static_cast<std::size_t>(cqe.user_data);
+                if (finished[j]) { continue; }
+                if (cqe.res > 0) {
+                    have[j] += static_cast<std::size_t>(cqe.res);
+                    if (have[j] >= ops[base + j].bytes) {
+                        finished[j] = 1;
+                        --active;
+                    } else {
+                        enqueue(j);
+                        need_flush = true;
+                    }
+                } else {
+                    finished[j] = 1;
+                    --active;
+                    ok = false;
+                }
+            }
+            if (need_flush && !flush_sq()) { withdraw_unsubmitted(); }
+        }
+        return ok;
+    }
+
+    std::size_t depth_          = 0;
+    bool ready_                 = false;
+    int ring_                   = -1;
+    std::size_t sq_bytes_       = 0, cq_bytes_ = 0, entries_bytes_ = 0;
+    void* sq_map_               = nullptr;
+    void* cq_map_               = nullptr;
+    void* entries_map_          = nullptr;
+    unsigned* sq_head_          = nullptr;
+    unsigned* sq_tail_          = nullptr;
+    unsigned* sq_mask_          = nullptr;
+    unsigned* sq_array_         = nullptr;
+    unsigned* cq_head_          = nullptr;
+    unsigned* cq_tail_          = nullptr;
+    unsigned* cq_mask_          = nullptr;
+    io_uring_sqe* entries_      = nullptr;
+    io_uring_cqe* completions_  = nullptr;
+};
+#else
+struct WriteOp {
+    int fd               = -1;
+    std::uint64_t offset = 0;
+    const unsigned char* src = nullptr;
+    std::size_t bytes    = 0;
+};
+class WriteRing {
+public:
+    explicit WriteRing(std::size_t) {}
+    [[nodiscard]] bool ready() const noexcept { return false; }
+    bool write_all(const std::vector<WriteOp>&) { return false; }
+};
+#endif
 
 } // namespace
 
@@ -189,7 +424,7 @@ namespace {
 // Host/device ownership: a layer's map and hot slots are touched by the host only while
 // `kernel_busy` is false (host threads serialize with L.mutex). Before an append kernel is
 // launched the main thread sets `kernel_busy`, records the launch on the layer's CUDA event,
-// and only clears it after the event completes. The worker skips busy layers. This replaces a
+// and only clears it after the event completes. Host workers skip busy layers. This replaces a
 // host/device spinlock: PCIe system atomics from the GPU are not atomic against host
 // cache-line RMWs on this platform, while single-sided writes with system fences are coherent.
 struct Layer {
@@ -206,10 +441,23 @@ struct Layer {
     int file_index  = 0;
     std::string path;
     std::mutex mutex;
+    std::condition_variable cv;
     std::int32_t pending_slot = -1; // main thread only
     std::uint64_t flushed_blocks = 0; // under mutex
     cudaEvent_t kernel_event = nullptr;
     std::atomic<bool> kernel_busy{false};
+    // Set by a wide prefill append: after the append kernel's event retires, no other kernel of
+    // this busy window reads the hot map (resolve/seal only follow narrow calls), so the writer
+    // may clear kernel_busy itself and flush the layer concurrently with the remaining compute.
+    bool kernel_map_only = false;
+    // Host-only state. `slot_writing[slot]` pins a slot whose record the writer is copying or
+    // writing to the file, so CLOCK eviction leaves it alone; `writes_pending` counts those
+    // entries so reset_layer can wait for them; `host_io_busy` serializes reader claims on the
+    // layer while the layer mutex is released around I/O.
+    std::vector<std::uint8_t> slot_writing;
+    int writes_pending = 0;
+    bool host_io_busy  = false;
+    bool resetting     = false;
 };
 
 void init_hot_map(Layer& layer) {
@@ -232,6 +480,9 @@ void init_hot_map(Layer& layer) {
     m.control[kQsaSsdError]         = 0;
     m.control[kQsaSsdFlushHead]     = 0;
     m.control[kQsaSsdFlushTail]     = 0;
+    layer.writes_pending            = 0;
+    layer.host_io_busy              = false;
+    std::fill(layer.slot_writing.begin(), layer.slot_writing.end(), std::uint8_t{0});
 }
 
 // Free-stack push under L.mutex; only the host pops, so the count needs no CAS.
@@ -241,6 +492,28 @@ void push_free_locked(Layer& L, int slot) {
     if (fc < 0 || fc >= m.slots) { return; }
     m.free_slots[fc] = slot;
     store_release(&m.control[kQsaSsdFreeCount], fc + 1);
+}
+
+void scatter_record(const QsaSsdRecordLayout& layout, const PagedKVLayerView& staging,
+                    const unsigned char* source, std::uint32_t b) {
+    constexpr std::uint32_t kBlocksPerPage = kPagedKVPageSize / kQsaSsdBlockTokens;
+    const std::uint32_t page   = b / kBlocksPerPage;
+    const std::uint32_t within = (b % kBlocksPerPage) * kQsaSsdBlockTokens;
+    const Tensor* planes[4]    = {&staging.k_pages, &staging.v_pages, &staging.k_scale_pages,
+                                  &staging.v_scale_pages};
+    for (std::uint32_t a = 0; a < layout.plane_count; ++a) {
+        if (planes[a]->data == nullptr) { continue; }
+        const std::uint32_t row_bytes = layout.row_bytes[a];
+        auto* dst_plane = static_cast<unsigned char*>(planes[a]->data);
+        for (std::uint32_t h = 0; h < layout.heads; ++h) {
+            const std::size_t src_off =
+                layout.plane_offset[a] + static_cast<std::size_t>(h) * 4 * row_bytes;
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(page) * layout.heads + h) * kPagedKVPageSize * row_bytes +
+                static_cast<std::size_t>(within) * row_bytes;
+            std::memcpy(dst_plane + dst_off, source + src_off, 4 * row_bytes);
+        }
+    }
 }
 
 } // namespace
@@ -258,22 +531,66 @@ struct QsaSsdTier::Impl {
     std::vector<std::unique_ptr<PinnedHostBuffer>> buffers;
     std::vector<PagedKVLayerView> staging_views;
     std::unique_ptr<PinnedHostBuffer> request_buffer;
-    std::unique_ptr<FileReadQueue> read_queue;
+    std::unique_ptr<FileReadQueue> prefill_queue;
+    std::vector<std::unique_ptr<FileReadQueue>> reader_queues;
     std::vector<std::filesystem::path> paths;
     std::vector<unsigned char> scratch;
-    std::thread worker;
+    std::vector<std::thread> readers;
+    std::thread writer;
     std::atomic<bool> stop{false};
     Stats stats;
     std::mutex stats_mutex;
+    // Prefill: per-lane handoff event for the H2D copy out of the pinned staging, and reusable
+    // snapshot / read buffers for load_history.
+    std::vector<cudaEvent_t> staging_events;
+    std::vector<std::uint8_t> staging_pending;
+    std::mutex staging_mutex;
+    AlignedBuffer prefill_buffer;
+    std::vector<int> prefill_slots;
+    // Writer: coalesced flush batches and deferred metadata commits (when a layer's append kernel
+    // is still running when the write completes).
+    AlignedBuffer write_buffer;
+    WriteRing write_ring{kWriteRingDepth};
+    struct FlushItem {
+        Layer* L = nullptr;
+        int block = 0;
+        int slot  = 0;
+        std::uint32_t gen = 0;
+    };
+    struct PendingCommit {
+        Layer* L = nullptr;
+        int block = 0;
+        int slot  = 0;
+        std::uint32_t gen = 0;
+        bool ok   = false;
+    };
+    std::vector<FlushItem> pending_items;
+    std::vector<PendingCommit> deferred_commits;
+    std::size_t writer_cursor = 0;
+    std::uint32_t reader_count = 2;
 
     ~Impl() { shutdown(); }
 
     void shutdown() noexcept {
         stop.store(true, std::memory_order_release);
-        if (worker.joinable()) {
-            try { worker.join(); } catch (...) {}
+        for (auto& t : readers) {
+            if (t.joinable()) {
+                try { t.join(); } catch (...) {}
+            }
         }
-        read_queue.reset();
+        if (writer.joinable()) {
+            try { writer.join(); } catch (...) {}
+        }
+        reader_queues.clear();
+        prefill_queue.reset();
+        for (auto& ev : staging_events) {
+            if (ev != nullptr) {
+                (void)cudaEventDestroy(ev);
+                ev = nullptr;
+            }
+        }
+        staging_events.clear();
+        staging_pending.clear();
         for (auto& layer : layers) {
             if (!layer) { continue; }
             if (layer->kernel_event != nullptr) {
@@ -309,30 +626,24 @@ struct QsaSsdTier::Impl {
         L.kernel_busy.store(false, std::memory_order_release);
     }
 
-    bool flush_slot(Layer& L, int slot, int block, std::uint32_t gen) {
-        const std::uint64_t offset =
-            static_cast<std::uint64_t>(block) * L.layout.record_bytes;
-        const void* source = L.hot_base + static_cast<std::uint64_t>(slot) * L.layout.record_bytes;
-        if (!pwrite_all(L.fd, source, L.layout.record_bytes, offset)) {
-            store_release(&L.map.control[kQsaSsdError], 3);
-            return false;
+    void wait_staging_copy(std::uint32_t lane) {
+        std::lock_guard<std::mutex> lock(staging_mutex);
+        if (lane < staging_pending.size() && staging_pending[lane] != 0) {
+            CUDA_CHECK(cudaEventSynchronize(staging_events[lane]));
+            staging_pending[lane] = 0;
         }
-        {
-            std::lock_guard<std::mutex> lock(stats_mutex);
-            ++stats.flushed_blocks;
-        }
-        if (L.map.slot_block[slot] == block && L.map.slot_gen[slot] == gen) {
-            store_release_u(&L.map.slot_dirty[slot], 0);
-            L.map.slot_complete[slot] = 1;
-            if (static_cast<std::uint64_t>(block) + 1 > L.flushed_blocks) {
-                L.flushed_blocks = static_cast<std::uint64_t>(block) + 1;
-            }
-        }
-        return true;
     }
 
-    // Frees one clean (or flushable) slot and returns it, or -1. Called under L.mutex with no
-    // append kernel running for this layer.
+    void note_staging_copy(std::uint32_t lane, cudaStream_t stream) {
+        std::lock_guard<std::mutex> lock(staging_mutex);
+        if (lane >= staging_events.size()) { return; }
+        CUDA_CHECK(cudaEventRecord(staging_events[lane], stream));
+        staging_pending[lane] = 1;
+    }
+
+    // Frees one clean slot and returns it, or -1. Dirty slots are left for the writer: they are
+    // still mapped (hits) until their flush ring entry retires, and once clean they can be
+    // evicted without any I/O on the caller's path. Called under L.mutex with no append kernel.
     int evict_one(Layer& L, std::uint32_t round) {
         auto& m = L.map;
         const int frontier = load_acquire(&m.control[kQsaSsdFrontierBlock]);
@@ -343,16 +654,14 @@ struct QsaSsdTier::Impl {
             if (m.slot_block[slot] < 0) { continue; }
             if (load_acquire_u(&m.slot_ref[slot]) == round) { continue; }
             if (load_acquire_u(&m.slot_busy[slot]) != 0) { continue; }
+            if (L.slot_writing[slot] != 0) { continue; }
             const int b = m.slot_block[slot];
             // Never evict the frontier or the recent window: a rejected draft rewrites positions
             // in the last few blocks, and re-appending a mid-record token needs the block's
             // earlier tokens still in the record.
             if (frontier >= 0 && b + kEvictGuardBlocks > frontier) { continue; }
             if (m.slot_high[slot] != 3) { continue; }
-            if (load_acquire_u(&m.slot_dirty[slot]) != 0) {
-                (void)flush_slot(L, slot, b, m.slot_gen[slot]);
-                if (load_acquire_u(&m.slot_dirty[slot]) != 0) { continue; }
-            }
+            if (load_acquire_u(&m.slot_dirty[slot]) != 0) { continue; }
             store_release(&m.table[b], -1);
             m.slot_block[slot]    = -1;
             m.slot_complete[slot] = 0;
@@ -369,128 +678,311 @@ struct QsaSsdTier::Impl {
         return -1;
     }
 
-    int acquire_slot(Layer& L, std::uint32_t round) {
-        auto& m = L.map;
-        const int fc = load_acquire(&m.control[kQsaSsdFreeCount]);
-        if (fc > 0) {
-            const int slot = m.free_slots[fc - 1];
-            store_release(&m.control[kQsaSsdFreeCount], fc - 1);
-            return slot;
+    bool has_flushable_locked(Layer& L) const {
+        const auto& m = L.map;
+        for (int slot = 0; slot < m.slots; ++slot) {
+            if (m.slot_block[slot] < 0) { continue; }
+            if (L.slot_writing[slot] != 0) { return true; }
+            if (load_acquire_u(&m.slot_dirty[slot]) != 0 &&
+                load_acquire_u(&m.slot_busy[slot]) == 0 && m.slot_high[slot] == 3) {
+                return true;
+            }
         }
-        return evict_one(L, round);
+        return false;
     }
 
-    // Called by the worker with L.mutex held and the layer's append kernel not running.
-    void drain_flush(Layer& L) {
+    // Called under L.mutex with a unique_lock so waiting for the writer releases the layer.
+    int acquire_slot_locked(std::unique_lock<std::mutex>& lock, Layer& L, std::uint32_t round) {
         auto& m = L.map;
-        int head = load_acquire(&m.control[kQsaSsdFlushHead]);
-        const int tail = load_acquire(&m.control[kQsaSsdFlushTail]);
-        int processed = 0;
-        while (head != tail && processed < 16) {
-            const int at = head % m.flush_capacity;
-            const std::uint32_t b   = m.flush_entries[at * 3 + 0];
-            const std::uint32_t s   = m.flush_entries[at * 3 + 1];
-            const std::uint32_t gen = m.flush_entries[at * 3 + 2];
-            ++head;
-            store_release(&m.control[kQsaSsdFlushHead], head);
-            ++processed;
-            if (b >= static_cast<std::uint32_t>(m.blocks) ||
-                s >= static_cast<std::uint32_t>(m.slots)) {
+        for (;;) {
+            const int fc = load_acquire(&m.control[kQsaSsdFreeCount]);
+            if (fc > 0) {
+                const int slot = m.free_slots[fc - 1];
+                store_release(&m.control[kQsaSsdFreeCount], fc - 1);
+                return slot;
+            }
+            const int slot = evict_one(L, round);
+            if (slot >= 0) { return slot; }
+            if (load_acquire(&m.control[kQsaSsdError]) != 0 ||
+                !has_flushable_locked(L) || stop.load(std::memory_order_acquire)) {
+                return -1;
+            }
+            L.cv.wait_for(lock, std::chrono::milliseconds(1));
+        }
+    }
+
+    // Called under L.mutex with a unique_lock. Evicts clean slots into the free stack; if the
+    // remaining candidates are dirty, waits for the writer to flush them (releasing the lock).
+    void ensure_free_locked(std::unique_lock<std::mutex>& lock, Layer& L, int needed) {
+        auto& m = L.map;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        while (load_acquire(&m.control[kQsaSsdFreeCount]) < needed) {
+            const std::uint32_t current =
+                static_cast<std::uint32_t>(load_acquire(&m.control[kQsaSsdRound]));
+            const std::uint32_t round = current == 0 ? kNoRefRound : current;
+            const int slot = evict_one(L, round);
+            if (slot >= 0) {
+                push_free_locked(L, slot);
                 continue;
             }
-            const int slot = static_cast<int>(s);
-            if (m.table[b] == static_cast<std::int32_t>(s) &&
-                m.slot_block[slot] == static_cast<int>(b) && m.slot_gen[slot] == gen &&
-                load_acquire_u(&m.slot_busy[slot]) == 0 &&
-                load_acquire_u(&m.slot_dirty[slot]) != 0) {
-                (void)flush_slot(L, slot, static_cast<int>(b), gen);
+            if (load_acquire(&m.control[kQsaSsdError]) != 0 ||
+                !has_flushable_locked(L) || stop.load(std::memory_order_acquire)) {
+                throw std::runtime_error(
+                    "QSA SSD hot pool has no evictable slot (all referenced or guarded)");
             }
+            if (std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("QSA SSD flush writer timed out freeing hot slots");
+            }
+            L.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
     }
 
-    bool read_missing(Layer& L, const std::vector<int>& blocks,
-                      const std::vector<int>& slots_of, std::uint64_t record_bytes) {
-        if (blocks.empty()) { return true; }
-        if (read_queue) {
-            std::vector<QueuedFileRead> reads;
-            reads.reserve(blocks.size());
-            for (std::size_t i = 0; i < blocks.size(); ++i) {
-                const std::uint64_t offset =
-                    static_cast<std::uint64_t>(blocks[i]) * record_bytes;
-                auto* destination = reinterpret_cast<std::uint8_t*>(
-                    L.hot_base + static_cast<std::uint64_t>(slots_of[i]) * record_bytes);
-                reads.push_back(QueuedFileRead{
-                    static_cast<std::size_t>(L.file_index), offset,
-                    std::span<std::uint8_t>(destination, static_cast<std::size_t>(record_bytes))});
+    // ------------------------------------------------------------------------------------
+    // Writer thread: drains GPU flush rings with coalesced, batched writes.
+    // ------------------------------------------------------------------------------------
+    bool commit_items(std::vector<PendingCommit>& commits) {
+        if (commits.empty()) { return false; }
+        std::sort(commits.begin(), commits.end(), [](const PendingCommit& a, const PendingCommit& b) {
+            if (a.L != b.L) { return a.L < b.L; }
+            return a.block < b.block;
+        });
+        std::vector<PendingCommit> remaining;
+        bool committed_any = false;
+        std::size_t i = 0;
+        while (i < commits.size()) {
+            std::size_t j = i;
+            Layer* L = commits[i].L;
+            while (j < commits.size() && commits[j].L == L) { ++j; }
+            std::lock_guard<std::mutex> lock(L->mutex);
+            if (L->kernel_busy.load(std::memory_order_acquire)) {
+                if (L->kernel_map_only) {
+                    wait_kernel(*L);
+                } else {
+                    for (std::size_t k = i; k < j; ++k) { remaining.push_back(commits[k]); }
+                    i = j;
+                    continue;
+                }
             }
-            try {
-                read_queue->read(reads);
-                return true;
-            } catch (const std::exception&) {
+            auto& m = L->map;
+            bool notify = false;
+            for (std::size_t k = i; k < j; ++k) {
+                const PendingCommit& c = commits[k];
+                const int slot = c.slot;
+                if (c.ok) {
+                    if (m.table[c.block] == slot && m.slot_block[slot] == c.block &&
+                        m.slot_gen[slot] == c.gen) {
+                        store_release_u(&m.slot_dirty[slot], 0);
+                        m.slot_complete[slot] = 1;
+                        if (static_cast<std::uint64_t>(c.block) + 1 > L->flushed_blocks) {
+                            L->flushed_blocks = static_cast<std::uint64_t>(c.block) + 1;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock_stats(stats_mutex);
+                            ++stats.flushed_blocks;
+                        }
+                    }
+                } else {
+                    // Keep the slot reusable so callers see the sticky error instead of hanging.
+                    if (m.table[c.block] == slot && m.slot_block[slot] == c.block &&
+                        m.slot_gen[slot] == c.gen) {
+                        store_release_u(&m.slot_dirty[slot], 0);
+                    }
+                    store_release(&m.control[kQsaSsdError], 3);
+                }
+                L->slot_writing[slot] = 0;
+                --L->writes_pending;
+                notify = true;
+            }
+            if (notify) { L->cv.notify_all(); }
+            committed_any = true;
+            i = j;
+        }
+        commits = std::move(remaining);
+        return committed_any;
+    }
+
+    void writer_main() {
+        const std::size_t max_blocks = std::max<std::size_t>(
+            1, write_buffer.bytes / std::max<std::uint64_t>(1, layout.record_bytes));
+        const std::size_t max_run_blocks = std::max<std::size_t>(
+            1, kPrefillMaxRunBytes / std::max<std::uint64_t>(1, layout.record_bytes));
+        const std::size_t record_bytes = static_cast<std::size_t>(layout.record_bytes);
+        while (!stop.load(std::memory_order_acquire)) {
+            bool did = false;
+            if (!deferred_commits.empty()) {
+                if (commit_items(deferred_commits)) { did = true; }
+            }
+            if (pending_items.size() < max_blocks && !layers.empty()) {
+                const std::size_t layer_count = layers.size();
+                for (std::size_t pass = 0; pass < layer_count && pending_items.size() < max_blocks;
+                     ++pass) {
+                    Layer& L = *layers[(writer_cursor + pass) % layer_count];
+                    std::unique_lock<std::mutex> lock(L.mutex, std::try_to_lock);
+                    if (!lock.owns_lock()) { continue; }
+                    if (L.resetting) { continue; }
+                    if (L.kernel_busy.load(std::memory_order_acquire)) {
+                        if (!L.kernel_map_only) { continue; }
+                        wait_kernel(L);
+                    }
+                    auto& m = L.map;
+                    int head = load_acquire(&m.control[kQsaSsdFlushHead]);
+                    const int tail = load_acquire(&m.control[kQsaSsdFlushTail]);
+                    bool advanced = false;
+                    while (head != tail && pending_items.size() < max_blocks) {
+                        const int at = head % m.flush_capacity;
+                        const std::uint32_t b   = m.flush_entries[at * 3 + 0];
+                        const std::uint32_t s   = m.flush_entries[at * 3 + 1];
+                        const std::uint32_t gen = m.flush_entries[at * 3 + 2];
+                        ++head;
+                        advanced = true;
+                        if (b >= static_cast<std::uint32_t>(m.blocks) ||
+                            s >= static_cast<std::uint32_t>(m.slots)) {
+                            continue;
+                        }
+                        const int slot = static_cast<int>(s);
+                        if (m.table[b] == slot && m.slot_block[slot] == static_cast<int>(b) &&
+                            m.slot_gen[slot] == gen &&
+                            load_acquire_u(&m.slot_dirty[slot]) != 0 &&
+                            L.slot_writing[slot] == 0) {
+                            L.slot_writing[slot] = 1;
+                            ++L.writes_pending;
+                            pending_items.push_back(
+                                FlushItem{&L, static_cast<int>(b), slot, gen});
+                        }
+                    }
+                    if (advanced) {
+                        store_release(&m.control[kQsaSsdFlushHead], head);
+                        did = true;
+                    }
+                }
+                writer_cursor = layer_count == 0 ? 0 : (writer_cursor + 1) % layer_count;
+            }
+            if (!pending_items.empty()) {
+                const std::size_t take = std::min(pending_items.size(), max_blocks);
+                std::vector<FlushItem> batch(pending_items.begin(),
+                                             pending_items.begin() + take);
+                pending_items.erase(pending_items.begin(), pending_items.begin() + take);
+                std::sort(batch.begin(), batch.end(), [](const FlushItem& a, const FlushItem& b) {
+                    if (a.L != b.L) { return a.L < b.L; }
+                    return a.block < b.block;
+                });
+                std::vector<WriteOp> ops;
+                ops.reserve(batch.size());
+                std::size_t cursor_bytes = 0;
+                std::size_t i = 0;
+                while (i < batch.size()) {
+                    const FlushItem& first = batch[i];
+                    std::size_t j = i + 1;
+                    while (j < batch.size() && batch[j].L == first.L &&
+                           batch[j].block == batch[i].block + static_cast<int>(j - i) &&
+                           (j - i) < max_run_blocks) {
+                        ++j;
+                    }
+                    const std::size_t count = j - i;
+                    for (std::size_t k = i; k < j; ++k) {
+                        const FlushItem& item = batch[k];
+                        const unsigned char* src =
+                            first.L->hot_base +
+                            static_cast<std::uint64_t>(item.slot) * record_bytes;
+                        std::memcpy(write_buffer.data + cursor_bytes +
+                                        (k - i) * record_bytes,
+                                    src, record_bytes);
+                    }
+                    WriteOp op;
+                    op.fd = first.L->fd;
+                    op.offset = static_cast<std::uint64_t>(first.block) * record_bytes;
+                    op.src = write_buffer.data + cursor_bytes;
+                    op.bytes = count * record_bytes;
+                    ops.push_back(op);
+                    cursor_bytes += count * record_bytes;
+                    i = j;
+                }
+                const bool ok = write_ring.write_all(ops);
+                std::vector<PendingCommit> commits;
+                commits.reserve(batch.size());
+                for (const FlushItem& item : batch) {
+                    commits.push_back(PendingCommit{item.L, item.block, item.slot, item.gen, ok});
+                }
+                (void)commit_items(commits);
+                deferred_commits.insert(deferred_commits.end(), commits.begin(), commits.end());
+                did = true;
+            }
+            if (!did) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Reader workers: claim prefetch requests, read missing blocks without the layer lock,
+    // then publish the hot slots.
+    // ------------------------------------------------------------------------------------
+    struct Claimed {
+        Layer* L           = nullptr;
+        RequestSlot* slot  = nullptr;
+        std::uint32_t lane = 0;
+        std::uint32_t layer = 0;
+        int tokens         = 0;
+        int first          = 0;
+        int error          = 0;
+        std::uint64_t hits = 0;
+        std::vector<int> blocks;
+        std::vector<int> slots;
+        std::chrono::steady_clock::time_point started;
+    };
+
+    bool claim_request(RequestSlot* slot, Claimed& c) {
+        c.slot = slot;
+        c.lane = slot->lane;
+        c.layer = slot->layer;
+        c.tokens = static_cast<int>(slot->tokens);
+        c.first = slot->first;
+        c.started = std::chrono::steady_clock::now();
+        try {
+            Layer& L = layer_at(c.lane, c.layer);
+            c.L = &L;
+            std::unique_lock<std::mutex> lock(L.mutex);
+            if (L.kernel_busy.load(std::memory_order_acquire) || L.host_io_busy || L.resetting) {
                 return false;
             }
-        }
-        for (std::size_t i = 0; i < blocks.size(); ++i) {
-            const std::uint64_t offset =
-                static_cast<std::uint64_t>(blocks[i]) * record_bytes;
-            void* destination =
-                L.hot_base + static_cast<std::uint64_t>(slots_of[i]) * record_bytes;
-            if (!pread_all(L.fd, destination, record_bytes, offset)) { return false; }
-        }
-        return true;
-    }
-
-    // Returns false when the layer's append kernel is still in flight: the request slot stays
-    // published (state 2) and the worker retries after the main thread clears the busy flag.
-    bool process_request(RequestSlot* slot) {
-        const std::uint32_t lane   = slot->lane;
-        const std::uint32_t layer  = slot->layer;
-        const int tokens           = static_cast<int>(slot->tokens);
-        const int first            = slot->first;
-        const std::uint32_t count  = slot->count;
-        int error = 0;
-        const auto started = std::chrono::steady_clock::now();
-        try {
-            Layer& L = layer_at(lane, layer);
-            std::lock_guard<std::mutex> lock(L.mutex);
-            if (L.kernel_busy.load(std::memory_order_acquire)) { return false; }
+            L.host_io_busy = true;
             auto& m = L.map;
             if (load_acquire(&m.control[kQsaSsdError]) != 0) {
-                error = 2;
+                c.error = 2;
             } else {
                 const int frontier = load_acquire(&m.control[kQsaSsdFrontierBlock]);
-                const int low  = first >> 2;
-                const int high = (first + tokens - 1) >> 2;
+                const int low  = c.first >> 2;
+                const int high = (c.first + c.tokens - 1) >> 2;
                 const std::uint32_t round =
                     static_cast<std::uint32_t>(++m.control[kQsaSsdRound]);
-                std::vector<int> missing;
-                std::vector<int> slots_of;
-                std::uint64_t hits = 0;
-                missing.reserve(count);
-                for (std::uint32_t i = 0; i < count && error == 0; ++i) {
+                const std::uint32_t count = slot->count;
+                c.blocks.reserve(count);
+                c.slots.reserve(count);
+                for (std::uint32_t i = 0; i < count && c.error == 0; ++i) {
                     const int b = slot->ids[i];
                     if (b < 0 || b >= m.blocks) { continue; }
                     if (b >= low && b <= high) { continue; }
                     int value = load_acquire(&m.table[b]);
                     if (value >= 0) {
                         store_release_u(&m.slot_ref[value], round);
-                        ++hits;
+                        ++c.hits;
                         continue;
                     }
                     if (value == -2) { continue; }
                     if (b >= frontier) {
-                        error = 4; // block neither resident nor appended yet
+                        c.error = 4; // block neither resident nor appended yet
                         break;
                     }
                     if (!__atomic_compare_exchange_n(&m.table[b], &value, -2, false,
                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                        if (value >= 0) { store_release_u(&m.slot_ref[value], round); ++hits; }
+                        if (value >= 0) {
+                            store_release_u(&m.slot_ref[value], round);
+                            ++c.hits;
+                        }
                         continue;
                     }
-                    const int hot_slot = acquire_slot(L, round);
+                    const int hot_slot = acquire_slot_locked(lock, L, round);
                     if (hot_slot < 0) {
                         store_release(&m.table[b], -1);
-                        error = 5; // no evictable slot
+                        c.error = 5; // no evictable slot
                         break;
                     }
                     m.slot_block[hot_slot]    = b;
@@ -500,30 +992,15 @@ struct QsaSsdTier::Impl {
                     m.slot_busy[hot_slot]     = 1;
                     ++m.slot_gen[hot_slot];
                     store_release_u(&m.slot_ref[hot_slot], round);
-                    missing.push_back(b);
-                    slots_of.push_back(hot_slot);
+                    c.blocks.push_back(b);
+                    c.slots.push_back(hot_slot);
                 }
-                bool ok = error == 0;
-                if (ok) {
-                    ok = read_missing(L, missing, slots_of, L.layout.record_bytes);
-                    if (!ok) { error = 6; }
-                }
-                if (ok) {
-                    for (std::size_t i = 0; i < missing.size(); ++i) {
-                        const int b = missing[i];
-                        const int hot_slot = slots_of[i];
-                        m.slot_block[hot_slot]    = b;
-                        m.slot_dirty[hot_slot]    = 0;
-                        m.slot_complete[hot_slot] = 1;
-                        m.slot_high[hot_slot]     = 3;
-                        m.slot_busy[hot_slot]     = 0;
-                        store_release(&m.table[b], hot_slot);
-                    }
-                } else {
-                    for (std::size_t i = 0; i < missing.size(); ++i) {
-                        const int b = missing[i];
+                if (c.error != 0) {
+                    // Roll back every block claimed before the failure.
+                    for (std::size_t i = 0; i < c.blocks.size(); ++i) {
+                        const int b = c.blocks[i];
                         if (load_acquire(&m.table[b]) == -2) { store_release(&m.table[b], -1); }
-                        const int hot_slot = slots_of[i];
+                        const int hot_slot = c.slots[i];
                         m.slot_block[hot_slot]    = -1;
                         m.slot_dirty[hot_slot]    = 0;
                         m.slot_complete[hot_slot] = 0;
@@ -531,67 +1008,326 @@ struct QsaSsdTier::Impl {
                         m.slot_busy[hot_slot]     = 0;
                         push_free_locked(L, hot_slot);
                     }
-                    store_release(&m.control[kQsaSsdError], error);
-                }
-                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - started)
-                                         .count();
-                {
-                    std::lock_guard<std::mutex> lock_stats(stats_mutex);
-                    ++stats.prefetch_requests;
-                    stats.prefetch_blocks += missing.size();
-                    stats.prefetch_hits += hits;
-                    stats.prefetch_ns += static_cast<std::uint64_t>(elapsed);
+                    c.blocks.clear();
+                    c.slots.clear();
                 }
             }
         } catch (const std::exception&) {
-            error = 7;
+            c.error = 7;
         }
-        slot->error = error;
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_store_n(&slot->state, 3u, __ATOMIC_RELEASE);
         return true;
     }
 
-    void worker_main() {
+    void finish_claim(Claimed& c, bool read_ok) {
+        if (c.error == 0 && !read_ok) { c.error = 6; }
+        Layer& L = *c.L;
+        {
+            std::lock_guard<std::mutex> lock(L.mutex);
+            auto& m = L.map;
+            if (c.error == 0) {
+                for (std::size_t i = 0; i < c.blocks.size(); ++i) {
+                    const int b = c.blocks[i];
+                    const int hot_slot = c.slots[i];
+                    m.slot_block[hot_slot]    = b;
+                    m.slot_dirty[hot_slot]    = 0;
+                    m.slot_complete[hot_slot] = 1;
+                    m.slot_high[hot_slot]     = 3;
+                    m.slot_busy[hot_slot]     = 0;
+                    store_release(&m.table[b], hot_slot);
+                }
+            } else if (c.error == 6 || c.error == 7) {
+                for (std::size_t i = 0; i < c.blocks.size(); ++i) {
+                    const int b = c.blocks[i];
+                    if (load_acquire(&m.table[b]) == -2) { store_release(&m.table[b], -1); }
+                    const int hot_slot = c.slots[i];
+                    m.slot_block[hot_slot]    = -1;
+                    m.slot_dirty[hot_slot]    = 0;
+                    m.slot_complete[hot_slot] = 0;
+                    m.slot_high[hot_slot]     = 0;
+                    m.slot_busy[hot_slot]     = 0;
+                    push_free_locked(L, hot_slot);
+                }
+                store_release(&m.control[kQsaSsdError], c.error);
+            } else if (c.error != 2) {
+                store_release(&m.control[kQsaSsdError], c.error);
+            }
+            L.host_io_busy = false;
+            L.cv.notify_all();
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - c.started)
+                                 .count();
+        {
+            std::lock_guard<std::mutex> lock_stats(stats_mutex);
+            ++stats.prefetch_requests;
+            stats.prefetch_blocks += c.blocks.size();
+            stats.prefetch_hits += c.hits;
+            stats.prefetch_ns += static_cast<std::uint64_t>(elapsed);
+        }
+        c.slot->error = c.error;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&c.slot->state, 3u, __ATOMIC_RELEASE);
+    }
+
+    void reader_main(std::size_t index) {
+        FileReadQueue* const queue = reader_queues[index].get();
+        std::vector<Claimed> batch;
+        std::vector<QueuedFileRead> reads;
         while (!stop.load(std::memory_order_acquire)) {
-            bool busy = false;
-            for (int i = 0; i < kRequestSlots; ++i) {
+            batch.clear();
+            for (int i = 0; i < kRequestSlots && batch.size() < 8; ++i) {
                 RequestSlot* slot = slot_at(i);
-                if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 2u) {
-                    if (process_request(slot)) { busy = true; }
+                std::uint32_t expected = 2u;
+                if (!__atomic_compare_exchange_n(&slot->state, &expected, kSlotClaimed, false,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    continue;
+                }
+                Claimed c;
+                if (!claim_request(slot, c)) {
+                    __atomic_store_n(&slot->state, 2u, __ATOMIC_RELEASE);
+                    continue;
+                }
+                if (c.L == nullptr) {
+                    slot->error = 7;
+                    __atomic_thread_fence(__ATOMIC_RELEASE);
+                    __atomic_store_n(&slot->state, 3u, __ATOMIC_RELEASE);
+                    continue;
+                }
+                batch.push_back(std::move(c));
+            }
+            if (batch.empty()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                continue;
+            }
+            reads.clear();
+            if (queue != nullptr) {
+                for (const Claimed& c : batch) {
+                    if (c.error != 0) { continue; }
+                    const std::uint64_t record_bytes = c.L->layout.record_bytes;
+                    for (std::size_t j = 0; j < c.blocks.size(); ++j) {
+                        const std::uint64_t offset =
+                            static_cast<std::uint64_t>(c.blocks[j]) * record_bytes;
+                        auto* destination = reinterpret_cast<std::uint8_t*>(
+                            c.L->hot_base +
+                            static_cast<std::uint64_t>(c.slots[j]) * record_bytes);
+                        reads.push_back(QueuedFileRead{
+                            static_cast<std::size_t>(c.L->file_index), offset,
+                            std::span<std::uint8_t>(destination,
+                                                    static_cast<std::size_t>(record_bytes))});
+                    }
                 }
             }
-            for (auto& ptr : layers) {
-                Layer& L = *ptr;
-                if (L.kernel_busy.load(std::memory_order_acquire)) { continue; }
-                if (load_acquire(&L.map.control[kQsaSsdFlushTail]) !=
-                    load_acquire(&L.map.control[kQsaSsdFlushHead])) {
-                    try {
-                        std::lock_guard<std::mutex> lock(L.mutex);
-                        if (L.kernel_busy.load(std::memory_order_acquire)) { continue; }
-                        drain_flush(L);
-                    } catch (const std::exception&) {}
-                    busy = true;
+            bool read_ok = true;
+            if (!reads.empty()) {
+                try {
+                    queue->read(reads);
+                } catch (const std::exception&) {
+                    read_ok = false;
+                }
+            } else {
+                for (const Claimed& c : batch) {
+                    if (c.error != 0) { continue; }
+                    const std::uint64_t record_bytes = c.L->layout.record_bytes;
+                    for (std::size_t j = 0; j < c.blocks.size(); ++j) {
+                        const std::uint64_t offset =
+                            static_cast<std::uint64_t>(c.blocks[j]) * record_bytes;
+                        void* destination =
+                            c.L->hot_base +
+                            static_cast<std::uint64_t>(c.slots[j]) * record_bytes;
+                        if (!pread_all(c.L->fd, destination, record_bytes, offset)) {
+                            read_ok = false;
+                            break;
+                        }
+                    }
+                    if (!read_ok) { break; }
                 }
             }
-            if (!busy) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
+            for (Claimed& c : batch) { finish_claim(c, read_ok); }
         }
     }
 
-    // Called under L.mutex with the layer's append kernel not running.
-    void ensure_free(Layer& L, int needed) {
-        auto& m = L.map;
-        while (load_acquire(&m.control[kQsaSsdFreeCount]) < needed) {
-            const std::uint32_t current =
-                static_cast<std::uint32_t>(load_acquire(&m.control[kQsaSsdRound]));
-            const std::uint32_t round = current == 0 ? kNoRefRound : current;
-            const int slot = evict_one(L, round);
-            if (slot < 0) {
-                throw std::runtime_error(
-                    "QSA SSD hot pool has no evictable slot (all dirty or referenced)");
+    // ------------------------------------------------------------------------------------
+    // Prefill history loader: coalesced batched O_DIRECT reads into an aligned buffer, then
+    // scatter into the pinned staging layer.
+    // ------------------------------------------------------------------------------------
+    void load_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position) {
+        Layer& L = layer_at(lane, layer);
+        const PagedKVLayerView& staging = staging_views[lane];
+        const std::uint64_t record_bytes = L.layout.record_bytes;
+        const std::uint32_t used_blocks =
+            (first_position + kQsaSsdBlockTokens - 1) / kQsaSsdBlockTokens;
+        wait_staging_copy(lane);
+        const std::uint32_t limit = std::min(used_blocks, blocks);
+        int frontier = -1;
+        {
+            std::lock_guard<std::mutex> lock(L.mutex);
+            wait_kernel(L);
+            const int err = load_acquire(&L.map.control[kQsaSsdError]);
+            if (err != 0) {
+                throw std::runtime_error("QSA SSD hot pool error (code " + std::to_string(err) +
+                                         ") at lane " + std::to_string(lane) + ", layer " +
+                                         std::to_string(layer));
             }
-            push_free_locked(L, slot);
+            frontier = load_acquire(&L.map.control[kQsaSsdFrontierBlock]);
+            prefill_slots.resize(limit);
+            for (std::uint32_t b = 0; b < limit; ++b) {
+                prefill_slots[b] = load_acquire(&L.map.table[b]);
+            }
+        }
+        // Validate missing blocks before touching staging.
+        for (std::uint32_t b = 0; b < limit; ++b) {
+            if (prefill_slots[b] < 0 && static_cast<int>(b) >= frontier) {
+                throw std::runtime_error("QSA SSD prefill history block " + std::to_string(b) +
+                                         " is neither in the hot pool nor written to its file");
+            }
+        }
+        int hits = 0;
+        int reads = 0;
+        // Resident blocks scatter straight from the pinned hot pool (no I/O).
+        for (std::uint32_t b = 0; b < limit; ++b) {
+            const int slot = prefill_slots[b];
+            if (slot < 0) { continue; }
+            ++hits;
+            const unsigned char* source =
+                L.hot_base + static_cast<std::uint64_t>(slot) * record_bytes;
+            scatter_record(L.layout, staging, source, b);
+        }
+        // Missing blocks: coalesce consecutive runs up to kPrefillMaxRunBytes, fill the aligned
+        // read buffer, and submit one io_uring batch per buffer fill.
+        const std::size_t max_run_blocks = std::max<std::size_t>(
+            1, kPrefillMaxRunBytes / static_cast<std::size_t>(record_bytes));
+        struct PendingRun {
+            std::uint32_t first_block = 0;
+            std::uint32_t count       = 0;
+            std::size_t buffer_off    = 0;
+        };
+        std::vector<PendingRun> group;
+        std::vector<QueuedFileRead> reads_group;
+        std::size_t cursor = 0;
+        const auto flush_group = [&]() {
+            if (group.empty()) { return; }
+            bool ok = true;
+            if (prefill_queue != nullptr) {
+                try {
+                    prefill_queue->read(reads_group);
+                } catch (const std::exception&) {
+                    ok = false;
+                }
+            } else {
+                for (std::size_t g = 0; g < group.size(); ++g) {
+                    const PendingRun& run = group[g];
+                    if (!pread_all(L.fd, prefill_buffer.data + run.buffer_off,
+                                   static_cast<std::size_t>(run.count) * record_bytes,
+                                   static_cast<std::uint64_t>(run.first_block) * record_bytes)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok) {
+                throw std::runtime_error("QSA SSD prefill history read failed at lane " +
+                                         std::to_string(lane) + ", layer " +
+                                         std::to_string(layer));
+            }
+            for (const PendingRun& run : group) {
+                for (std::uint32_t j = 0; j < run.count; ++j) {
+                    const std::uint32_t b = run.first_block + j;
+                    const unsigned char* source =
+                        prefill_buffer.data + run.buffer_off +
+                        static_cast<std::size_t>(j) * record_bytes;
+                    scatter_record(L.layout, staging, source, b);
+                }
+            }
+            group.clear();
+            reads_group.clear();
+            cursor = 0;
+        };
+        for (std::uint32_t b = 0; b < limit;) {
+            if (prefill_slots[b] >= 0) {
+                ++b;
+                continue;
+            }
+            std::uint32_t run_end = b + 1;
+            while (run_end < limit && prefill_slots[run_end] < 0 &&
+                   static_cast<std::size_t>(run_end - b) < max_run_blocks) {
+                ++run_end;
+            }
+            const std::uint32_t run_count = run_end - b;
+            const std::size_t run_bytes =
+                static_cast<std::size_t>(run_count) * static_cast<std::size_t>(record_bytes);
+            if (cursor + run_bytes > prefill_buffer.bytes || group.size() >= kPrefillMaxReads) {
+                flush_group();
+            }
+            const std::size_t buffer_off = cursor;
+            if (prefill_queue != nullptr) {
+                reads_group.push_back(QueuedFileRead{
+                    static_cast<std::size_t>(L.file_index),
+                    static_cast<std::uint64_t>(b) * record_bytes,
+                    std::span<std::uint8_t>(prefill_buffer.data + buffer_off,
+                                            static_cast<std::size_t>(run_bytes))});
+            }
+            group.push_back(PendingRun{b, run_count, buffer_off});
+            cursor += run_bytes;
+            reads += static_cast<int>(run_count);
+            b = run_end;
+        }
+        flush_group();
+        if (ssd_debug()) {
+            std::fprintf(stderr,
+                         "[ssd] load_history lane %u layer %u first %u used %u frontier %d hits %d reads %d\n",
+                         lane, layer, first_position, used_blocks, frontier, hits, reads);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Main-thread API helpers.
+    // ------------------------------------------------------------------------------------
+    void append_impl(const Tensor& k, const Tensor& v, const Tensor& positions, Layer& L,
+                     cudaStream_t stream, bool map_only) {
+        const int tokens = k.ne[2];
+        // Keep a small slot margin for the frontier guard and the batch's reserved slots.
+        const int slot_margin = 16;
+        const int max_batch_tokens = std::max(
+            64, std::min(kAppendBatchTokens,
+                         static_cast<int>(L.map.slots - slot_margin) * 4));
+        for (int offset = 0; offset < tokens; offset += max_batch_tokens) {
+            const int batch = std::min(tokens - offset, max_batch_tokens);
+            const int needed = (batch + 3) / 4 + 1;
+            if (needed > kReservedSlots) {
+                throw std::logic_error("QSA SSD append batch needs too many reserved slots");
+            }
+            const Tensor kb = k.slice(2, offset, batch);
+            const Tensor vb = v.slice(2, offset, batch);
+            const Tensor pb = positions.slice(0, offset, batch);
+            {
+                std::unique_lock<std::mutex> lock(L.mutex);
+                wait_kernel(L);
+                while (L.host_io_busy) {
+                    if (stop.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("QSA SSD tier is shutting down");
+                    }
+                    L.cv.wait_for(lock, std::chrono::milliseconds(1));
+                }
+                ensure_free_locked(lock, L, needed);
+                const int fc = L.map.control[kQsaSsdFreeCount] - needed;
+                if (fc < 0) { throw std::logic_error("QSA SSD free stack underflow"); }
+                for (int i = 0; i < needed; ++i) { L.reserved[i] = L.map.free_slots[fc + i]; }
+                store_release(&L.map.control[kQsaSsdFreeCount], fc);
+                // Launch and record the event under the lock so the writer can safely sync the
+                // event when it clears a map-only busy window.
+                L.kernel_map_only = map_only;
+                L.kernel_busy.store(true, std::memory_order_release);
+                try {
+                    qsa_ssd_detail::launch_append_bf16(kb.data, vb.data, pb.data, batch, L.map,
+                                                       L.layout, L.hot_base, L.reserved, needed,
+                                                       stream);
+                    CUDA_CHECK(cudaEventRecord(L.kernel_event, stream));
+                } catch (...) {
+                    L.kernel_busy.store(false, std::memory_order_release);
+                    throw;
+                }
+            }
+            if (offset + batch < tokens) { wait_kernel(L); }
         }
     }
 };
@@ -679,7 +1415,7 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
     if (fs.f_type == 0x01021994 /* TMPFS_MAGIC */ || fs.f_type == 0x858458f6 /* RAMFS_MAGIC */) {
         throw std::invalid_argument(
             "QSA SSD tier directory " + config.directory +
-            " is on tmpfs/ramfs; put it on the system ext4 disk (e.g. /var/tmp/ninfer-kv-ssd)");
+            " is on tmpfs/ramfs; put it on the system ext4 disk (e.g., /var/tmp/ninfer-kv-ssd)");
     }
     const std::uint64_t available =
         static_cast<std::uint64_t>(fs.f_bavail) * static_cast<std::uint64_t>(fs.f_frsize);
@@ -699,6 +1435,8 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
 #endif
 
     im.scratch.resize(im.layout.record_bytes);
+    im.prefill_buffer.allocate(kPrefillBufferBytes);
+    im.write_buffer.allocate(kWriteBufferBytes);
     im.paths.reserve(static_cast<std::size_t>(config.lanes) * im.layers_per_lane);
     im.layers.reserve(static_cast<std::size_t>(config.lanes) * im.layers_per_lane);
     for (std::uint32_t lane = 0; lane < config.lanes; ++lane) {
@@ -729,6 +1467,7 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
             L->map = qsa_ssd_hot_map(im.buffers.back()->data(),
                                      static_cast<std::int32_t>(im.blocks),
                                      static_cast<std::int32_t>(im.slots), kFlushCapacity);
+            L->slot_writing.assign(im.slots, 0);
             init_hot_map(*L);
             im.buffers.push_back(
                 std::make_unique<PinnedHostBuffer>(kReservedSlots * sizeof(std::int32_t)));
@@ -745,7 +1484,7 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
         }
     }
 
-    // Create/truncate the files, then open the shared read queue over them.
+    // Create/truncate the files, then open the shared read queues over them.
     for (auto& ptr : im.layers) {
         Layer& L = *ptr;
 #if defined(__linux__)
@@ -767,9 +1506,23 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
 #endif
     }
     try {
-        im.read_queue = FileReadQueue::open(im.paths, im.direct_io, kFileReadDepth);
+        im.prefill_queue = FileReadQueue::open(im.paths, im.direct_io, kFileReadDepth);
     } catch (const std::exception&) {
-        im.read_queue.reset(); // fall back to positioned pread on the layer's own fd
+        im.prefill_queue.reset();
+    }
+    const char* const reader_env = std::getenv("NINFER_QSA_SSD_READERS");
+    if (reader_env != nullptr) {
+        const int parsed = std::atoi(reader_env);
+        if (parsed >= 1 && parsed <= 16) { im.reader_count = static_cast<std::uint32_t>(parsed); }
+    }
+    for (std::uint32_t r = 0; r < im.reader_count; ++r) {
+        std::unique_ptr<FileReadQueue> queue;
+        try {
+            queue = FileReadQueue::open(im.paths, im.direct_io, kFileReadDepth);
+        } catch (const std::exception&) {
+            queue.reset();
+        }
+        im.reader_queues.push_back(std::move(queue));
     }
 
     // Per-lane pinned prefill staging (one full layer history, 64-token pages, identity table).
@@ -796,6 +1549,10 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
         view.num_kv_heads = static_cast<std::int32_t>(config.heads);
         view.storage      = config.pool_template.storage;
         im.staging_views.push_back(view);
+        cudaEvent_t event = nullptr;
+        CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        im.staging_events.push_back(event);
+        im.staging_pending.push_back(0);
     }
 
     const std::size_t request_bytes =
@@ -803,7 +1560,20 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
     im.request_buffer = std::make_unique<PinnedHostBuffer>(request_bytes);
     std::memset(im.request_buffer->data(), 0, request_bytes);
 
-    im.worker = std::thread([&im] { im.worker_main(); });
+    im.writer = std::thread([&im] {
+        try {
+            im.writer_main();
+        } catch (...) {
+            for (auto& ptr : im.layers) {
+                if (!ptr) { continue; }
+                store_release(&ptr->map.control[kQsaSsdError], 7);
+                ptr->cv.notify_all();
+            }
+        }
+    });
+    for (std::uint32_t r = 0; r < im.reader_count; ++r) {
+        im.readers.emplace_back([&im, r] { im.reader_main(r); });
+    }
 }
 
 QsaSsdTier::~QsaSsdTier() = default;
@@ -813,57 +1583,13 @@ const PagedKVLayerView& QsaSsdTier::staging_view(std::uint32_t lane) const {
     return impl_->staging_views[lane];
 }
 
+void QsaSsdTier::staging_copy_issued(std::uint32_t lane, cudaStream_t stream) {
+    impl_->note_staging_copy(lane, stream);
+}
+
 void QsaSsdTier::load_history(std::uint32_t lane, std::uint32_t layer,
                               std::uint32_t first_position) {
-    Impl& im = *impl_;
-    Layer& L = im.layer_at(lane, layer);
-    const PagedKVLayerView& staging = im.staging_views[lane];
-    const std::uint64_t record_bytes = L.layout.record_bytes;
-    const std::uint32_t heads = L.layout.heads;
-    const std::uint32_t used_blocks =
-        (first_position + kQsaSsdBlockTokens - 1) / kQsaSsdBlockTokens;
-    std::lock_guard<std::mutex> lock(L.mutex);
-    im.wait_kernel(L);
-    const int frontier = load_acquire(&L.map.control[kQsaSsdFrontierBlock]);
-    int hits = 0, reads = 0;
-    for (std::uint32_t b = 0; b < used_blocks && b < im.blocks; ++b) {
-        const unsigned char* source = nullptr;
-        const int slot = L.map.table[b];
-        if (slot >= 0) { ++hits; } else { ++reads; }
-        if (slot >= 0) {
-            source = L.hot_base + static_cast<std::uint64_t>(slot) * record_bytes;
-        } else {
-            if (static_cast<int>(b) >= frontier) {
-                throw std::runtime_error("QSA SSD prefill history block " + std::to_string(b) +
-                                         " is neither in the hot pool nor written to its file");
-            }
-            if (!pread_all(L.fd, im.scratch.data(), record_bytes,
-                           static_cast<std::uint64_t>(b) * record_bytes)) {
-                throw std::runtime_error("QSA SSD prefill history read failed at block " +
-                                         std::to_string(b));
-            }
-            source = im.scratch.data();
-        }
-        const std::uint32_t page   = b / (kPagedKVPageSize / kQsaSsdBlockTokens);
-        const std::uint32_t within = (b % (kPagedKVPageSize / kQsaSsdBlockTokens)) *
-                                     kQsaSsdBlockTokens;
-        const Tensor* planes[4] = {&staging.k_pages, &staging.v_pages,
-                                   &staging.k_scale_pages, &staging.v_scale_pages};
-        for (std::uint32_t a = 0; a < L.layout.plane_count; ++a) {
-            if (planes[a]->data == nullptr) { continue; }
-            const std::uint32_t row_bytes = L.layout.row_bytes[a];
-            auto* dst_plane = static_cast<unsigned char*>(planes[a]->data);
-            for (std::uint32_t h = 0; h < heads; ++h) {
-                const std::size_t src_off =
-                    L.layout.plane_offset[a] + static_cast<std::size_t>(h) * 4 * row_bytes;
-                const std::size_t dst_off =
-                    (static_cast<std::size_t>(page) * heads + h) * kPagedKVPageSize * row_bytes +
-                    static_cast<std::size_t>(within) * row_bytes;
-                std::memcpy(dst_plane + dst_off, source + src_off, 4 * row_bytes);
-            }
-        }
-    }
-    if (ssd_debug()) { std::fprintf(stderr, "[ssd] load_history lane %u layer %u first %u used %u frontier %d hits %d reads %d\n", lane, layer, first_position, used_blocks, frontier, hits, reads); }
+    impl_->load_history(lane, layer, first_position);
 }
 
 void QsaSsdTier::wait_prefetch(std::uint32_t lane, std::uint32_t layer) {
@@ -966,7 +1692,8 @@ void QsaSsdTier::request_prefetch(std::uint32_t lane, std::uint32_t layer, const
 }
 
 void QsaSsdTier::append(const Tensor& k, const Tensor& v, const Tensor& positions,
-                        std::uint32_t lane, std::uint32_t layer, cudaStream_t stream) {
+                        std::uint32_t lane, std::uint32_t layer, cudaStream_t stream,
+                        bool map_only) {
     Impl& im = *impl_;
     Layer& L = im.layer_at(lane, layer);
     const int tokens = k.ne[2];
@@ -977,36 +1704,7 @@ void QsaSsdTier::append(const Tensor& k, const Tensor& v, const Tensor& position
         v.ne[2] != tokens || positions.ne[0] != tokens || tokens <= 0) {
         throw std::invalid_argument("QSA SSD append expects BF16 [256,heads,W] and I32 [W]");
     }
-    for (int offset = 0; offset < tokens; offset += kAppendBatchTokens) {
-        const int batch = std::min(tokens - offset, kAppendBatchTokens);
-        const int needed = (batch + 3) / 4 + 1;
-        if (needed > kReservedSlots) {
-            throw std::logic_error("QSA SSD append batch needs too many reserved slots");
-        }
-        const Tensor kb = k.slice(2, offset, batch);
-        const Tensor vb = v.slice(2, offset, batch);
-        const Tensor pb = positions.slice(0, offset, batch);
-        {
-            std::lock_guard<std::mutex> lock(L.mutex);
-            im.wait_kernel(L);
-            im.ensure_free(L, needed);
-            const int fc = L.map.control[kQsaSsdFreeCount] - needed;
-            if (fc < 0) { throw std::logic_error("QSA SSD free stack underflow"); }
-            for (int i = 0; i < needed; ++i) { L.reserved[i] = L.map.free_slots[fc + i]; }
-            store_release(&L.map.control[kQsaSsdFreeCount], fc);
-            L.kernel_busy.store(true, std::memory_order_release);
-        }
-        try {
-            qsa_ssd_detail::launch_append_bf16(kb.data, vb.data, pb.data, batch, L.map, L.layout,
-                                               L.hot_base, L.reserved, needed, stream);
-            CUDA_CHECK(cudaEventRecord(L.kernel_event, stream));
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(L.mutex);
-            L.kernel_busy.store(false, std::memory_order_release);
-            throw;
-        }
-        if (offset + batch < tokens) { im.wait_kernel(L); }
-    }
+    im.append_impl(k, v, positions, L, stream, map_only);
 }
 
 void QsaSsdTier::seal_stream(std::uint32_t lane, std::uint32_t layer, cudaStream_t stream) {
@@ -1036,16 +1734,30 @@ void QsaSsdTier::reset_layer(std::uint32_t lane, std::uint32_t layer) {
     Impl& im = *impl_;
     Layer& L = im.layer_at(lane, layer);
     wait_prefetch(lane, layer);
-    std::lock_guard<std::mutex> lock(L.mutex);
+    std::unique_lock<std::mutex> lock(L.mutex);
     im.wait_kernel(L);
+    L.resetting = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    while (L.writes_pending > 0) {
+        if (std::chrono::steady_clock::now() > deadline ||
+            im.stop.load(std::memory_order_acquire)) {
+            L.resetting = false;
+            throw std::runtime_error("QSA SSD reset timed out waiting for pending writes");
+        }
+        L.cv.wait_for(lock, std::chrono::milliseconds(1));
+    }
 #if defined(__linux__)
     if (::ftruncate(L.fd, 0) != 0) {
+        L.resetting = false;
         throw std::runtime_error("QSA SSD tier cannot truncate " + L.path + ": " +
                                  std::strerror(errno));
     }
 #endif
     init_hot_map(L);
     L.flushed_blocks = 0;
+    L.resetting = false;
+    lock.unlock();
+    L.cv.notify_all();
 }
 
 void QsaSsdTier::reset_lane(std::uint32_t lane) {

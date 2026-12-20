@@ -2298,9 +2298,20 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                     qsa_stream->staged_layer = -1;
                 } else {
                     wide_stream_call = true;
-                    CUDA_CHECK(cudaMemcpyAsync(&first_host, first.data, sizeof(std::int32_t),
-                                               cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    bool have_first_host = false;
+                    if (active_positions_host_ != nullptr) {
+                        first_host = active_positions_host_[part.column];
+                        have_first_host = true;
+                    } else if (active_positions_start_ >= 0) {
+                        first_host = active_positions_start_ + part.column;
+                        have_first_host = true;
+                    }
+                    if (!have_first_host) {
+                        CUDA_CHECK(cudaMemcpyAsync(&first_host, first.data,
+                                                   sizeof(std::int32_t),
+                                                   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                    }
                     if (first_host == 0) {
                         ops::kv_stream_reset(stream_layer->map, stream);
                         ssd->reset_layer(lane, ssd_layer_index);
@@ -2333,10 +2344,15 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                                 static_cast<std::size_t>(used_pages) * page_bytes,
                                 cudaMemcpyHostToDevice, stream));
                         }
+                        // The pinned staging may be overwritten by the next layer's history load
+                        // as soon as this copy retires; record it so the CPU can read the next
+                        // layer while the GPU computes this one.
+                        ssd->staging_copy_issued(lane, stream);
                     }
                     ops::kv_cache_append(k_span, v_span, call_positions, qsa_stream->staging,
                                          stream);
-                    ssd->append(k_span, v_span, call_positions, lane, ssd_layer_index, stream);
+                    ssd->append(k_span, v_span, call_positions, lane, ssd_layer_index, stream,
+                                /*map_only=*/true);
                     qsa_stream->staged_lane       = static_cast<std::int32_t>(lane);
                     qsa_stream->staged_layer      = full_attention_index;
                     qsa_stream->staged_generation = qsa_stream->lane_generation[lane];
@@ -4316,6 +4332,10 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
             ScopedPositions scoped_cache(active_cache_positions_, positions);
             ScopedPositions scoped_rope(active_rope_positions_, rope_positions);
+            ScopedValue<const std::int32_t*> scoped_positions_host(active_positions_host_,
+                                                                   nullptr);
+            ScopedValue<std::int32_t> scoped_positions_start(active_positions_start_,
+                                                             base_i + t0);
             const auto visible = static_cast<std::uint32_t>(base_i + t0 + len);
             const ops::CausalAttentionExecutionEnvelope chunk_envelope{
                 .min_visible_keys   = visible,
@@ -4664,6 +4684,9 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
             });
         ScopedPositions scoped_cache(active_cache_positions_, positions);
         ScopedPositions scoped_rope(active_rope_positions_, positions);
+        ScopedValue<const std::int32_t*> scoped_positions_host(active_positions_host_,
+                                                               positions_host.data());
+        ScopedValue<std::int32_t> scoped_positions_start(active_positions_start_, -1);
         ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, widest->envelope);
         ScopedValue<std::span<const SegmentBinding>> scoped_segments(
             active_segments_, std::span<const SegmentBinding>(bindings.data(), bindings.size()));

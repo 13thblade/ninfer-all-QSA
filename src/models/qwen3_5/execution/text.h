@@ -588,6 +588,11 @@ private:
     std::uint32_t text_kv_base_;
     const Tensor* active_cache_positions_                                          = nullptr;
     const Tensor* active_rope_positions_                                           = nullptr;
+    // Host copy of the active prefill chunk's cache positions (an explicit vector for a batched
+    // prefill, or a contiguous start position for a chunk prefill). The SSD wide path uses it to
+    // avoid a per-layer D2H sync that would serialize CPU history reads behind GPU compute.
+    const std::int32_t* active_positions_host_                                     = nullptr;
+    std::int32_t active_positions_start_                                           = -1;
     const Tensor* active_kv_table_rows_                                            = nullptr;
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;

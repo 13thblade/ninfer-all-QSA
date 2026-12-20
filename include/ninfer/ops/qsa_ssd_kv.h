@@ -131,8 +131,14 @@ public:
     [[nodiscard]] const PagedKVLayerView& staging_view(std::uint32_t lane) const;
 
     // Fill the lane's pinned staging with blocks [0, ceil(first_position / 4)) of (lane, layer),
-    // reading each block from the hot pool when resident, else from the SSD file.
+    // reading each block from the hot pool when resident, else from the SSD file. Batched and
+    // coalesced on the SSD side; waits only for the previous staging H2D copy of this lane.
     void load_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position);
+
+    // Record that the host-to-device copy out of the lane's pinned prefill staging has been
+    // queued on `stream`; the next load_history for this lane waits for it before overwriting
+    // the staging. Lets the CPU read the next layer while the GPU computes the current one.
+    void staging_copy_issued(std::uint32_t lane, cudaStream_t stream);
 
     // Wait pending work for (lane, layer), truncate its file and reset its hot map. The caller
     // must have synchronized the stream that may have written the layer's hot slots.
@@ -150,8 +156,12 @@ public:
 
     // Append BF16 K/V rows of `positions` into (lane, layer)'s hot pool (and queue completed
     // blocks for the SSD flush). `k`/`v` are contiguous BF16 [256, heads, tokens].
+    // `map_only` tells the tier that no further kernel of this stream window reads the hot map
+    // (wide prefill): after the append kernel retires, the flush writer may clear the layer's
+    // busy window itself and flush concurrently. Narrow calls leave it false because resolve_hot
+    // follows the append on the stream.
     void append(const Tensor& k, const Tensor& v, const Tensor& positions, std::uint32_t lane,
-                std::uint32_t layer, cudaStream_t stream);
+                std::uint32_t layer, cudaStream_t stream, bool map_only = false);
 
     // Extend the (lane, layer) kernel-exclusion window to the work queued on `stream` since
     // the append (e.g. kv_stream_resolve_hot reading the hot map): record the layer event after
