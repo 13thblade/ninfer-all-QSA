@@ -143,7 +143,7 @@ This fork's additions and modifications are Copyright (c) 2026 13thblade, offere
 # NInfer-all
 
 A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27B, Qwen3.6-35B-A3B,
-their fine-tunes and Ternary Bonsai 2 and 2.5), Qwen3.8-Flash-Next and Edge0's latent-MoE models built on it,
+their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's adapter), Qwen3.8-Flash-Next and Edge0's latent-MoE models built on it,
 Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash and Thinking Machines' looped
 Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of memory. It serves the
 OpenAI, Anthropic and llama.cpp APIs from one GPU, or from up to eight as pipeline stages on Linux. The same chat model
@@ -166,52 +166,49 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 ## What's New
 
-<!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; no descriptions, mechanisms, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
+<!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
-- **2026-11-25:** Inkling 2's [MXFP8 expert banks](docs/inkling2.md#ud-q8_k_xl) (`mxfp8`) in UD-Q8_K_XL; [Ternary Bonsai 2.5 27B](docs/performance/bonsai-2-5-2026-11.md) in both of PrismML's forms, PTQ1_0 and PQ2_0, with its MTP head and vision tower, [published](#supported-models); PrismML's [PTQ1_0 ternary blocks](docs/gguf.md#formats), multiplied as stored.
-- **2026-11-24:** Inkling 2 [drafting with DSpark faster](docs/inkling2.md#what-runs): its Markov head scores each draft row's 16,384 likeliest tokens; every MoE family with host or disk experts [decoding faster](docs/qwen3-8-flash-next.md#the-expert-cache) (Qwen3.6-35B-A3B 15%, Flint 4.5%): the device cache's tier trades an expert only for 1.5 times its routes and places the experts a prompt calls for; Inkling 2 [prefilling long prompts faster](docs/inkling2.md#long-contexts); Inkling 2's [shared loop KV](docs/inkling2.md#shared-loop-kv) (`--loop-kv`), an opt-in, lossy mode; Inkling 2 [drafting with incoai's DFlash2 drafter](docs/inkling2.md#dflash2) (`--spec dflash2`), in its six [published artifacts](#inkling-2-mini).
-- **2026-11-23:** Inkling 2 [decoding faster](docs/inkling2.md#what-runs), [decoding faster after long prompts](docs/inkling2.md#long-contexts) and [prefilling long prompts faster](docs/inkling2.md#long-contexts); Gemma 4 and Flint decoding faster on Blackwell cards ([Gemma 4](docs/gemma4.md#what-runs), [Flint](docs/flint.md#what-runs)); Flint [decoding faster with `int8`, `rk8v4` and `rk4v4` KV](docs/flint.md#kv-cache); Flash-Next [prefilling long prompts faster](docs/qwen3-8-flash-next.md#execution); faster prompt chunks with [`cp.async` tiles](docs/device-profiles.md#what-is-calibrated) for NVFP4 weights; vLLM's [`bad_words`](docs/serving.md#banned-words), strings a reply never writes, and the CLI's [`--bad-word`](docs/cli.md); [`--no-structured-output-instruction`](docs/serving.md#structured-output), which keeps a constrained request's messages as the caller sent them; [device profiles](docs/gpus.md) for six more GPUs; Inkling 2 Mini [on Turing](docs/inkling2.md#long-contexts).
-- **2026-11-22:** [POST /shutdown](docs/serving.md#stop-the-server), the HTTP form of the graceful stop, registered by [`--admin-token`](docs/serving.md#server-options); [POST /v1/answer_now](docs/serving.md#answer-now), which ends a running reply's thinking; Inkling 2's [MXFP8 KV cache](docs/inkling2.md#kv-cache), its default (`--kv-dtype mxfp8`), and its [`int8`, `rk8v4` and `rk4v4` KV formats](docs/inkling2.md#kv-cache); Flint's [`int8`, `rk8v4` and `rk4v4` KV formats](docs/flint.md#kv-cache); for Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next a [disk tier, prefix cache file and session slots](docs/serving.md#context-cache-of-the-other-families) (`--disk-kv-path`, `--prefix-cache-file`, `--slot-save-path`), and a checkpoint inside a long message, so a document followed by another question resumes after the document; [thinking budgets](docs/serving.md#openai-chat-completions) and `--reasoning-loop conclude` for Inkling 2, Flint and Gemma 4; Inkling 2 [prefilling and decoding faster at long contexts](docs/inkling2.md#long-contexts).
-- **2026-11-21:** [Inkling 2 Mini](docs/inkling2.md), the first looped transformer, from Unsloth's UD-IQ4_XS GGUF with the release's vision tower and DSpark drafter, [published](#supported-models); its [Q8_0 vision tower](docs/inkling2.md#converting) from a llama.cpp mmproj, and IsValorum's [APEX-I MiniPlus](docs/inkling2.md#apex-i-miniplus), [published](#supported-models); Unsloth's [UD-IQ1_M, UD-Q2_K_XL and UD-Q3_K_XL](docs/inkling2.md#smaller-quantizations) (8.2 to 13.4 GiB), [published](#supported-models); Unsloth's [UD-Q8_K_XL](docs/inkling2.md#ud-q8_k_xl) with its BF16 attention, head and experts (22.1 GiB), [published](#supported-models).
-- **2026-11-20:** Faster GGUF prompt chunks with [`cp.async` tiles](docs/device-profiles.md#what-is-calibrated) for Q4_0, Q5_0, Q8_0, IQ4_NL, Q5_K, Q2_0, IQ4_XS and IQ1_M weights; [device profiles](docs/gpus.md) for nine more GPUs.
-- **2026-11-19:** [Gemma 4 31B](docs/gemma4.md#gemma-4-31b) with its MTP assistant and vision tower, [published](#supported-models); [Basalt Flash-Next pack and serving-JSON conversion](docs/basalt-conversion.md), [Q8PLE n-gram tables](docs/qwen3-8-flash-next.md#q8ple-tables) and their [conversion from NVIDIA's FP8 PLE](docs/flash-next-native-dflash2.md#q8ple-directly-from-nvidia-fp8) with a [source-preserving Flash-Next recipe](docs/flash-next-native-dflash2.md), and [native FP16 KV](docs/qwen3-8-flash-next.md#native-fp16-kv) for Flash-Next and Edge0 (`--kv-dtype fp16`).
-- **2026-11-16:** [System One image boxes and image URLs](docs/serving.md#image-boxes), [`--media-urls`](docs/serving.md#media-urls) that sets the size of a fetched media URL (URLs are refused without it), and Qwen3.8-27B GGUFs with a [condensed vocabulary](docs/weight-conversion.md#a-condensed-vocabulary).
-- **2026-11-13:** [Edge0-145B and Edge0-120B](docs/edge0.md), latent-MoE models on the Flash-Next skeleton, converted from Edge0's release folders and [published](#supported-models) for all four releases with the base model's Vision tower, ggml's [NVFP4 blocks](docs/gguf.md), Flash-Next and Edge0 models reading [either family's n-gram table](docs/qwen3-8-flash-next.md#another-table-of-the-same-shape), [DSpine drafting](docs/cli.md#speculative-decoding) in every family from a drafter artifact of its own (`--spec dspine --draft-model`) with [Tencent's Qwen3.8-27B drafter converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3), [`--adaptive-mtp` for DFlash, DFlash2 and DSpine](docs/serving.md#adaptive-mtp) on Qwen3.5-core models, and DeepSeek-V4.1 [hot Engram rows in RAM](docs/deepseek-v41.md#the-hot-row-profile) (`--ngram-residency ram-hot`), with a hot-row profile in the published Engram table and in [Edge0's FP8 n-gram table](docs/edge0.md).
-- **2026-11-12:** [Launch configuration files](docs/cli.md#launch-configuration-files) (`--config`), with [one for each launch recipe](docs/recipes.md) in `configs/`.
-- **2026-11-11:** [Faster prefill](docs/maintainer/qwen3_5-model.md#prefill-decode-and-mtp) and [request preparation](docs/maintainer/qwen3_5-model.md#request-preparation) in every family, disk experts read [from a second drive or straight into GPU memory](docs/expert-disk-reads.md) (`--expert-mirror`, `--expert-direct`), and [Gumbel-max sampling with drafts drawn the same way](docs/cli.md#speculative-decoding) (`--gumbel-sampling`).
-- **2026-11-10:** [DFlash2 drafting for Qwen3.6-35B-A3B](docs/cli.md#speculative-decoding), Flash-Next artifacts of [Unsloth's Dynamic v3.1 GGUFs](docs/qwen3-8-flash-next.md#convert), Flash-Next prompts past 8,192 tokens [prefilling 1.1-1.4 times as fast](docs/qwen3-8-flash-next.md#expert-placements) with host or disk experts, Qwen3.5-core prompts that the hybrid cache taps [prefilling in one pass](docs/maintainer/hybrid-prefix-cache-spec.md#72-in-pass-exact-taps) (a 213-token first prompt 11% sooner), the hybrid cache over pipeline stages and tensor parallelism with [`--use-alt-prefix-caching`](docs/serving.md#server-options), DeepSeek-V4.1 [attention caches in the release's FP8/FP4 codes](docs/deepseek-v41.md#what-runs), DSpark drafting with host or disk experts [keeping 64 drafter experts a block on the GPU](docs/deepseek-v41.md#the-drafters-experts), 1.12 times as fast on an RTX 4090 (`--draft-experts`), Flash-Next with device experts [decoding 1.10 times as fast](docs/qwen3-8-flash-next.md#execution) (1.12 with MTP), and context lookup that [keeps the occurrence it copies](docs/flint.md#measurements), 1.06-1.40 times as fast on answers that copy one of two versions of a file (`--lookup-ngram`), and [`--kv-dtype bf16p`](docs/cli.md#context-and-memory), BF16's KV bits in 23% fewer bytes.
+- **2026-11-30:** [Looped Qwen3.8-27B](docs/looped-qwen.md), [published](#looped-qwen38-27b); [loop adapters](docs/looped-qwen.md#running) for dense Qwen3.5-core models; Inkling 2's [LoopCD-Hidden](docs/inkling2.md#loopcd-hidden); typed decisions [reasoning on near ties](docs/serving.md#typed-decisions); [hot expert placement](docs/maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families); faster Inkling 2 [UD-Q8_K_XL prefill](docs/inkling2.md#ud-q8_k_xl).
+- **2026-11-29:** Faster [Gemma 4](docs/gemma4.md#what-runs), [Flint](docs/flint.md#what-runs), [Qwen3.6-35B-A3B](docs/maintainer/qwen3_5-model.md#prefill-decode-and-mtp) and [GGUF](docs/gguf.md#products) decode.
+- **2026-11-28:** [Up to 64 requests](docs/performance.md#up-to-64-requests-at-once) in every family; Qwen3.5-core [MTP beside them](docs/serving.md#execution-behavior); [request parking](docs/serving.md#parking); prompts [paced to the decode round](docs/serving.md#execution-behavior); [router draining](docs/serving.md#several-models-router); [shared prompt passes](docs/performance.md#shared-prompt-passes) and [prompt spans](docs/performance.md#prompt-spans-with-host-and-disk-experts); faster [many-request decode](docs/performance.md#up-to-64-requests-with-host-experts), [Bonsai tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) and [Inkling 2 prefill](docs/inkling2.md#what-runs).
+- **2026-11-27:** [Tess-4.5-26B-A3B](docs/inkling2.md#tess-45); [up to 64 requests](docs/performance.md#up-to-64-requests-at-once) in Qwen3.5-core models; wider [sampling ranges](docs/cli.md#common-options); [Gumbel-sampled DSpark drafts](docs/cli.md#speculative-decoding); a [KV host tier](docs/cli.md#kv-host-tier); [models from Hugging Face](docs/cli.md#artifacts-from-the-hugging-face-hub); an [MTP attention window](docs/serving.md#mtp-attention-window); [expert route bias](docs/cli.md#route-bias-toward-held-experts); Gemma 4 31B [DFlash and DSpark drafters](docs/gemma4.md#dflash-and-dspark-drafters-for-the-31b); a faster [CPU expert share](docs/qwen3-8-flash-next.md#the-cpu-share).
+- **2026-11-26:** Inkling 2 [GSQ-RCO artifacts](docs/inkling2.md#gsq-rco); IQ2_XS in the [CPU expert share](docs/qwen3-8-flash-next.md#the-cpu-share); `https://` MCP servers in the [WebUI](docs/serving.md#webui).
+- **2026-11-25:** [Ternary Bonsai 2.5 27B](docs/performance/bonsai-2-5-2026-11.md), [published](#supported-models); [PTQ1_0 ternary blocks](docs/gguf.md#formats); Inkling 2 [MXFP8 expert banks](docs/inkling2.md#ud-q8_k_xl).
+- **2026-11-24:** Inkling 2 [DFlash2 drafting](docs/inkling2.md#dflash2) and [shared loop KV](docs/inkling2.md#shared-loop-kv); faster Inkling 2 [DSpark drafting](docs/inkling2.md#what-runs) and [long prompts](docs/inkling2.md#long-contexts), and [host and disk experts](docs/qwen3-8-flash-next.md#the-expert-cache) in every MoE family.
+- **2026-11-23:** vLLM's [`bad_words`](docs/serving.md#banned-words); [`--no-structured-output-instruction`](docs/serving.md#structured-output); Inkling 2 [on Turing](docs/inkling2.md#long-contexts); [device profiles](docs/gpus.md) for six more GPUs; faster [Inkling 2](docs/inkling2.md#long-contexts), [Flint](docs/flint.md#kv-cache), [Gemma 4](docs/gemma4.md#what-runs), [Flash-Next prefill](docs/qwen3-8-flash-next.md#execution) and [NVFP4 prompts](docs/device-profiles.md#what-is-calibrated).
+- **2026-11-22:** [POST /shutdown](docs/serving.md#stop-the-server) and [POST /v1/answer_now](docs/serving.md#answer-now); [Inkling 2](docs/inkling2.md#kv-cache) and [Flint](docs/flint.md#kv-cache) KV formats; a [disk context cache and session slots](docs/serving.md#context-cache-of-the-other-families) in every family; [thinking budgets](docs/serving.md#openai-chat-completions) in more families; faster Inkling 2 [long contexts](docs/inkling2.md#long-contexts).
+- **2026-11-21:** [Inkling 2 Mini](docs/inkling2.md) and its [published artifacts](#inkling-2-mini).
+- **2026-11-20:** Faster [GGUF prompts](docs/device-profiles.md#what-is-calibrated); [device profiles](docs/gpus.md) for nine more GPUs.
+- **2026-11-19:** [Gemma 4 31B](docs/gemma4.md#gemma-4-31b), [published](#supported-models); [Basalt conversion](docs/basalt-conversion.md); [Q8PLE n-gram tables](docs/qwen3-8-flash-next.md#q8ple-tables); Flash-Next [FP16 KV](docs/qwen3-8-flash-next.md#native-fp16-kv).
+- **2026-11-16:** System One [image boxes and image URLs](docs/serving.md#image-boxes); Qwen3.8-27B GGUFs with a [condensed vocabulary](docs/weight-conversion.md#a-condensed-vocabulary).
+- **2026-11-13:** [Edge0-145B and Edge0-120B](docs/edge0.md), [published](#supported-models); ggml's [NVFP4 blocks](docs/gguf.md); Flash-Next and Edge0 [sharing n-gram tables](docs/qwen3-8-flash-next.md#another-table-of-the-same-shape); [DSpine drafting](docs/cli.md#speculative-decoding) with a [Qwen3.8-27B drafter](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3); [adaptive MTP](docs/serving.md#adaptive-mtp); DeepSeek-V4.1 [hot Engram rows](docs/deepseek-v41.md#the-hot-row-profile).
+- **2026-11-12:** [Launch configuration files](docs/cli.md#launch-configuration-files), [one per launch recipe](docs/recipes.md).
+- **2026-11-11:** Faster [prefill](docs/maintainer/qwen3_5-model.md#prefill-decode-and-mtp) and [request preparation](docs/maintainer/qwen3_5-model.md#request-preparation); [disk expert reads](docs/expert-disk-reads.md) from a second drive or into GPU memory; [Gumbel-max sampling](docs/cli.md#speculative-decoding).
+- **2026-11-10:** [DFlash2 for Qwen3.6-35B-A3B](docs/cli.md#speculative-decoding); Flash-Next [Unsloth v3.1 artifacts](docs/qwen3-8-flash-next.md#convert); the hybrid cache [with pipelines and tensor parallelism](docs/serving.md#server-options); DeepSeek-V4.1 [FP8/FP4 caches](docs/deepseek-v41.md#what-runs) and [GPU drafter experts](docs/deepseek-v41.md#the-drafters-experts); [`bf16p` KV](docs/cli.md#context-and-memory); faster Flash-Next [prefill](docs/qwen3-8-flash-next.md#expert-placements) and [decode](docs/qwen3-8-flash-next.md#execution), [cached prompts](docs/maintainer/hybrid-prefix-cache-spec.md#72-in-pass-exact-taps) and [context lookup](docs/flint.md#measurements).
 - **2026-11-07:** Flash-Next [media prompts in the context cache](docs/qwen3-8-flash-next.md#media-conversations-on-one-rtx-4090) and [MTP drafts for media requests](docs/qwen3-8-flash-next.md#mtp-speculative-decoding).
-- **2026-11-06:** Faster Q4_K [prompts](docs/device-profiles.md#what-is-calibrated) for dense layers and routed experts.
+- **2026-11-06:** Faster Q4_K [prompts](docs/device-profiles.md#what-is-calibrated).
 - **2026-11-05:** Faster DeepSeek-V4.1 [prefill tail](docs/deepseek-v41.md#the-prefill-tail), [IQ1_M expert prompts](docs/deepseek-v41.md#iq1_m-experts-in-prompt-chunks) and [Engram reads](docs/deepseek-v41.md#the-engram-table).
-- **2026-11-04:** Flash-Next [DFlash2 drafting](docs/qwen3-8-flash-next.md#dflash2-speculative-decoding), faster Flash-Next [tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism-of-qwen38-flash-next) and [concurrent requests with host experts](docs/qwen3-8-flash-next.md#sequences-kv-and-the-context-cache), [BF16 and 8-bit tensor-parallel prompt partials](docs/maintainer/pipeline-stages.md#tensor-parallelism), faster [expert parallelism](docs/maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families), and DeepSeek-V4.1-Flash [conversion of ISTA-DASLab's llama.cpp-layout GGUFs and Coder build](docs/deepseek-v41.md#converting) with a [published Coder artifact](docs/deepseek-v41.md#running).
-- **2026-11-03:** Faster [tensor-parallel decode and prefill](docs/maintainer/pipeline-stages.md#tensor-parallelism) for Qwen3.5-core models and llama.cpp [control vectors and direction LoRA adapters](docs/serving.md#lora-adapters-and-control-vectors).
-- **2026-11-02:** [Tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) selects exchange routes by size from startup timings, including peer writes.
-- **2026-10-30:** [Bundled media libraries](docs/release-archive-linux.md#media-libraries), [pre-Blackwell NVFP4](docs/cli.md#common-options), Qwen3.5 FP32 logits, a faster first request after startup, and [prefill pacing](docs/serving.md#execution-behavior).
-- **2026-10-29:** [Faster tensor-parallel prefill](docs/maintainer/pipeline-stages.md#tensor-parallelism), with native NVFP4/FP8 shares on RTX 50.
-- **2026-10-27:** [Tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) speeds up decode without peer access and covers all Flash-Next layers.
-  Qwen3.5 gains [invariant attention](docs/maintainer/qwen3_5-model.md#invariant-attention).
-  The [DeepSeek-V4.1-Flash STQ drafter](docs/deepseek-v41.md#the-stq-drafter) uses half the VRAM of Unsloth's drafter.
-- **2026-10-26:** Flash-Next [prefills and decodes faster with disk experts](docs/qwen3-8-flash-next.md#expert-placements).
-  [Tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) supports all dense weight formats and DFlash.
-  All MoE families support [expert parallelism](docs/maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families).
-  [DeepSeek-V4.1-Flash](docs/deepseek-v41.md) gains CPU-assisted expert execution, DSpark drafting, and image input.
-- **2026-10-25:** NInfer supports [DeepSeek-V4.1-Flash](docs/deepseek-v41.md) from IQ1_M GGUF with host or disk experts.
-  Dense Qwen3.5-core models gain `--tensor-parallel`.
-- **2026-10-24:** [Flint](docs/flint.md#measurements) decodes 348 tok/s on an RTX 5090 and 210 on an RTX 4090 with host experts.
-- **2026-10-23:** NInfer supports [Flint](docs/flint.md) from Unsloth's UD-Q4_K_XL GGUF.
-  [Native releases](https://github.com/iamwavecut/ninfer-all/releases/latest) cover Windows and Debian 13 with CUDA 12.9 and 13.4.
-- **2026-10-22:** [Typed decisions](docs/serving.md#typed-decisions) are available at `/v1/decisions` and `/v1/systemone`.
-  Every model family supports YaRN.
-- **2026-10-20:** [CPU threads compute a share of host experts](docs/qwen3-8-flash-next.md#the-cpu-share) beside the GPU.
-- **2026-10-18:** The hybrid prefix cache is the server default.
-- **2026-10-17:** [Pipeline stages across GPU architectures](docs/build-linux.md#cards-of-several-architectures-in-one-pipeline) in one build.
+- **2026-11-04:** Flash-Next [DFlash2 drafting](docs/qwen3-8-flash-next.md#dflash2-speculative-decoding); DeepSeek-V4.1 [Coder](docs/deepseek-v41.md#running) and [llama.cpp-layout conversion](docs/deepseek-v41.md#converting); faster Flash-Next [tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism-of-qwen38-flash-next) and [host-expert concurrency](docs/qwen3-8-flash-next.md#sequences-kv-and-the-context-cache), [tensor-parallel prompts](docs/maintainer/pipeline-stages.md#tensor-parallelism) and [expert parallelism](docs/maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families).
+- **2026-11-03:** Faster [tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) for Qwen3.5-core models; llama.cpp [control vectors and LoRA adapters](docs/serving.md#lora-adapters-and-control-vectors).
+- **2026-11-02:** [Tensor-parallel peer writes](docs/maintainer/pipeline-stages.md#tensor-parallelism).
+- **2026-10-30:** [Bundled media libraries](docs/release-archive-linux.md#media-libraries); [pre-Blackwell NVFP4](docs/cli.md#common-options); Qwen3.5 FP32 logits; a faster first request; [prefill pacing](docs/serving.md#execution-behavior).
+- **2026-10-29:** Faster [tensor-parallel prefill](docs/maintainer/pipeline-stages.md#tensor-parallelism).
+- **2026-10-27:** Faster [tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism); Qwen3.5 [invariant attention](docs/maintainer/qwen3_5-model.md#invariant-attention); DeepSeek-V4.1's [STQ drafter](docs/deepseek-v41.md#the-stq-drafter).
+- **2026-10-26:** Faster Flash-Next [disk experts](docs/qwen3-8-flash-next.md#expert-placements); [tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) for every dense format and DFlash; [expert parallelism](docs/maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families) in every MoE family; DeepSeek-V4.1 [CPU expert share, DSpark drafting and images](docs/deepseek-v41.md).
+- **2026-10-25:** [DeepSeek-V4.1-Flash](docs/deepseek-v41.md); tensor parallelism for dense Qwen3.5-core models.
+- **2026-10-24:** Faster [Flint](docs/flint.md#measurements).
+- **2026-10-23:** [Flint](docs/flint.md); [native releases](https://github.com/iamwavecut/ninfer-all/releases/latest) for Windows and Debian 13.
+- **2026-10-22:** [Typed decisions](docs/serving.md#typed-decisions); YaRN in every family.
+- **2026-10-20:** A [CPU share of host experts](docs/qwen3-8-flash-next.md#the-cpu-share).
+- **2026-10-18:** The hybrid prefix cache by default in the server.
+- **2026-10-17:** [Pipeline stages across GPU architectures](docs/build-linux.md#cards-of-several-architectures-in-one-pipeline).
 - **2026-10-16:** [Device profiles](docs/gpus.md) for 36 more GPUs; Gemma 4 and Qwen MoE experts in host memory or on disk.
-- **2026-10-14:** Turing (`sm_75`): the [TITAN RTX](docs/performance/titan-rtx-2026-10.md) and RTX 20 series.
-- **2026-10-12:** Volta (`sm_70`): the [Tesla V100](docs/performance/tesla-v100-2026-10.md).
+- **2026-10-14:** Turing: the [TITAN RTX](docs/performance/titan-rtx-2026-10.md) and RTX 20 series.
+- **2026-10-12:** Volta: the [Tesla V100](docs/performance/tesla-v100-2026-10.md).
 - **2026-10-11:** [Gemma 4 26B-A4B](docs/gemma4.md) with MTP, images and video.
-- **2026-10-06:** [Qwen3.8-Flash-Next](docs/qwen3-8-flash-next.md), experts on the GPU, in host memory or on disk.
+- **2026-10-06:** [Qwen3.8-Flash-Next](docs/qwen3-8-flash-next.md).
 - **2026-09-26:** NInfer-all and [Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3).
-- **2026-09-23:** [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) on one RTX 3090.
+- **2026-09-23:** [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3).
 
 ## Quick start
 
@@ -256,6 +253,11 @@ ninfer-serve models/Ternary-Bonsai-2-27B-ninfer-v3.ninfer --model-id bonsai2-27b
 
 # The same options from the repository's configuration file.
 ninfer-serve --config configs/bonsai2-27b-dflash2.ini
+
+# The repository in place of the path: the file is fetched into the Hugging Face cache first.
+ninfer-serve WaveCut/Ternary-Bonsai-2-27B-NInfer-v3 --model-id bonsai2-27b \
+  --max-context 262144 --kv-capacity 262144 --kv-dtype rk8v4 --gdn-state-fp16 \
+  --spec dflash2 --draft-tokens 5
 ```
 
 A build listens on 127.0.0.1:8080 unless `--host` and `--port` say otherwise. [Building](#building) shows
@@ -335,8 +337,9 @@ Every card by name, with what has run on it:
 
 ## Supported Models
 
-Each name links to its Hugging Face card. `hf download REPO FILE.ninfer --local-dir models` fetches a file.
-The Bonsai, GSQ-RCO, Flash-Next, Edge0, Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 artifacts use formats that only this engine reads.
+Each name links to its Hugging Face card. `hf download REPO FILE.ninfer --local-dir models` fetches a file, and the
+programs also take the repository itself in place of a path ([artifacts from the Hub](docs/cli.md#artifacts-from-the-hugging-face-hub)).
+The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 artifacts use formats that only this engine reads.
 Rows go from the fewest bits per weight to the most.
 ✓ means the artifact carries the component, — that it does not.
 Drafting lists the drafters the artifact carries; a linked one is an artifact of its own.
@@ -367,6 +370,16 @@ their Notes link it, and [N-gram tables](#n-gram-tables) lists them all.
 | [MXFP8-CRACK](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-v3) | 16.96 | groupwise-int | ✓ | MTP<br>Proposal head<br>[DSpine](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3) | Without bundled DFlash2 adapter |
 | [DSpine Drafter (Tencent)](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3) | 2.27 | Q8 layers and a BF16 code bridge | — | — | Drafter artifact loaded with `--spec dspine --draft-model` beside any Qwen3.8-27B artifact |
 
+### Looped Qwen3.8-27B
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [Loop adapter v3.1.2](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3) | 0.23 | FP32, as published | — | — | An overlay: `--loop-adapter` attaches it to the official, GSQ-RCO IQ3_S, Ternary Bonsai 2 or 2.5 artifact above; with the official, a mean of 24.75 of 30 on AIME 2025 over four seeds under the release's protocol and grader, against 23.75 for the release's vLLM plugin on the BF16 weights (the base model: 21.75) |
+
+The v3.1 loop adapter runs three passes over layers 24-39 with LoopCD-Hidden on the last; the base
+artifact keeps its own drafters, and without `--loop-adapter` it runs as before
+([looped Qwen3.8-27B](docs/looped-qwen.md)).
+
 ### Qwen3.6-35B-A3B
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
@@ -396,6 +409,7 @@ their Notes link it, and [N-gram tables](#n-gram-tables) lists them all.
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
+| [Gemma 4 31B it heretic i1-IQ4_XS](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-v3) | 18.89 | GGUF IQ4_XS blocks | — | DFlash<br>DSpark | coder3101's heretic (decensored) tune in mradermacher's imatrix GGUF byte for byte; manateelazycat's DFlash drafter for the tune, Hikari07jp's DSpark drafter for the original 31B |
 | [Gemma 4 26B-A4B it QAT](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3) | 14.75 | GGUF Q4_0 blocks | ✓ | MTP | Google's QAT GGUF byte for byte; MTP is Google's QAT assistant |
 | [Gemma 4 31B it QAT](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-v3) | 17.77 | GGUF Q4_0 blocks | ✓ | MTP | Google's QAT GGUF byte for byte, the dense model; MTP is Google's QAT assistant for it |
 
@@ -417,10 +431,13 @@ their Notes link it, and [N-gram tables](#n-gram-tables) lists them all.
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
 | [Inkling 2 Mini UD-IQ1_M](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ1_M-NInfer-v3) | 8.87 | GGUF blocks, IQ1_S to IQ2_S [gate; up], Q2_0 down banks | ✓ | DSpark<br>DFlash2 | Unsloth's UD-IQ1_M GGUF byte for byte; otherwise as UD-IQ4_XS |
+| [Inkling 2 Mini GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Inkling-2-Mini-GSQ-RCO-IQ2_S-NInfer-v3) | 9.75 | GGUF blocks, IQ1_S to IQ2_S [gate; up], Q2_0 and IQ4_NL down banks; BF16 token table and relative projections | ✓ | DSpark<br>DFlash2 | ISTA-DASLab's GSQ-RCO IQ2_S GGUF byte for byte; otherwise as UD-IQ4_XS |
 | [Inkling 2 Mini UD-Q2_K_XL](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q2_K_XL-NInfer-v3) | 10.07 | GGUF blocks, IQ1_S to IQ2_S [gate; up], Q2_0 and NVFP4 down banks | ✓ | DSpark<br>DFlash2 | Unsloth's UD-Q2_K_XL GGUF byte for byte, its one MXFP4 bank as the same values in Q8_0; otherwise as UD-IQ4_XS |
+| [Inkling 2 Mini GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Inkling-2-Mini-GSQ-RCO-IQ3_S-NInfer-v3) | 12.03 | GGUF blocks, IQ1_S to IQ3_S [gate; up], IQ4_NL and Q2_0 down banks; BF16 token table and relative projections | ✓ | DSpark<br>DFlash2 | ISTA-DASLab's GSQ-RCO IQ3_S GGUF byte for byte; otherwise as UD-IQ4_XS |
 | [Inkling 2 Mini APEX-I MiniPlus V2.1](https://huggingface.co/WaveCut/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-NInfer-v3) | 13.48 | GGUF blocks, IQ3_XXS and IQ3_S experts | ✓ | DSpark<br>DFlash2 | IsValorum's APEX-I MiniPlus GGUF byte for byte with its Q8_0 vision tower; Unsloth's DSpark drafter; otherwise as UD-IQ4_XS |
 | [Inkling 2 Mini UD-Q3_K_XL](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3) | 14.09 | GGUF blocks, NVFP4 and IQ3 experts | ✓ | DSpark<br>DFlash2 | Unsloth's UD-Q3_K_XL GGUF byte for byte; otherwise as UD-IQ4_XS |
 | [Inkling 2 Mini UD-IQ4_XS](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3) | 16.05 | GGUF blocks, NVFP4 experts in 20 of 24 layers | ✓ | DSpark<br>DFlash2 | Unsloth's UD-IQ4_XS GGUF byte for byte; Q8_0 vision tower (images); DSpark drafter, by default for one request at a time, incoai's DFlash2 drafter (`--spec dflash2`) or context lookup |
+| [Tess-4.5-26B-A3B NVFP4](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-NVFP4-NInfer-v3) | 17.69 | GGUF blocks, NVFP4 experts in 20 of 24 layers | ✓ | DSpark<br>DFlash2 | Migel Tissera's [agentic-coding fine-tune](docs/inkling2.md#tess-45) of Inkling 2 Mini, the author's NVFP4 GGUF byte for byte; Q8_0 vision tower; IQ4_NL DSpark drafter |
 | [Inkling 2 Mini UD-Q8_K_XL](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q8_K_XL-NInfer-v3) | 19.07 | BF16 attention, head and token table; MXFP8 experts in layers 20-23, NVFP4 in the other 20 | ✓ | DSpark<br>DFlash2 | Unsloth's UD-Q8_K_XL GGUF byte for byte except layers 20-23's BF16 experts, the same values in MXFP8; a card of 24 GB, or host experts; otherwise as UD-IQ4_XS |
 
 Tencent's [DSpine drafter for Qwen3.8-27B](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3)
@@ -640,7 +657,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 *Click a section to expand it.*
 
 <details>
-<summary><b>Models and weight formats</b> — Qwen3.5 family, GGUF block formats, Ternary Bonsai 2 and 2.5, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 Mini</summary>
+<summary><b>Models and weight formats</b> — Qwen3.5 family, GGUF block formats, Ternary Bonsai 2 and 2.5, loop adapters, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 Mini</summary>
 
 - **Qwen3.5 family.** Dense and MoE (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`) with MTP,
   DFlash (35B-A3B) and DFlash2 (Qwen3.8-27B, 35B-A3B) drafters, Vision for images and video, and
@@ -663,6 +680,13 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   28-byte blocks, multiplied in place by kernels of their own. Both artifacts carry PrismML's MTP
   head in its Q4_0 blocks, the release's Vision tower and an exact proposal head
   ([measurements](docs/performance/bonsai-2-5-2026-11.md)).
+- **Loop adapters.** Jason Titus's [Looped Qwen3.8-27B](docs/looped-qwen.md) adapter runs the
+  core layers 24-39 three times a token with low-rank updates and LoopCD-Hidden on the last pass,
+  over any Qwen3.8-27B artifact of its geometry: the official and GSQ-RCO IQ3_S weights and Ternary
+  Bonsai 2 and 2.5. `--loop-adapter` attaches the published adapter, an overlay file of its own, to
+  any of them. Every pass keeps its own keys, values and states; the context cache, CUDA Graphs,
+  every drafter, pipeline stages and tensor parallelism run per visit, and `--loop-passes`,
+  `--loop-cd-omega` and `--loop-cd-ref` change the depth and LoopCD at startup.
 - **Qwen3.8-Flash-Next.** The 125B-parameter MoE (512 experts, about 6B active) from the GSQ-RCO
   GGUF releases, with its experts on the GPUs, in pinned host memory with a GPU cache
   (`--expert-residency host`) or in the artifact's files read into a GPU cache
@@ -707,8 +731,8 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   Strata 0.2.6 decodes at 34 to 40 tok/s and prefills at 635 to 690
   ([DeepSeek-V4.1-Flash](docs/deepseek-v41.md)).
 - **Inkling 2 Mini.** Thinking Machines' looped 26.4B MoE (3.4B active per token), the engine's
-  first looped transformer, from Unsloth's UD-IQ4_XS GGUF (15.4 GiB), its UD-IQ1_M to UD-Q3_K_XL (8.2 to 13.4 GiB), its UD-Q8_K_XL (18.5 GiB) or
-  IsValorum's APEX-I MiniPlus (12.8 GiB) imported block for block: 24 stored layers run as 48 visits, the 12 core layers three
+  first looped transformer, from Unsloth's UD-IQ4_XS GGUF (15.4 GiB), its UD-IQ1_M to UD-Q3_K_XL (8.2 to 13.4 GiB), its UD-Q8_K_XL (18.5 GiB),
+  IsValorum's APEX-I MiniPlus (12.8 GiB) or ISTA-DASLab's GSQ-RCO IQ2_S and IQ3_S (8.4 and 10.6 GiB) imported block for block: 24 stored layers run as 48 visits, the 12 core layers three
   times with messages between passes, sliding-window and full attention with a learned distance
   table and sinks, depth attention over the earlier layers' states, 128 routed experts, up to eight
   concurrent requests with prefix reuse through host memory, the model's own reasoning and tool-call
@@ -789,8 +813,10 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   ([Serving](docs/serving.md#context-cache-of-the-other-families)).
 - Precision trades that buy context: `--embedding-q4`, `--lm-head-q6`, `--gdn-state-fp16`
   ([quality trades](docs/maintainer/quality-trade-experiments.md)).
-- A token embedding kept in mapped host memory (`--embedding-residency host`), which frees its
-  VRAM for context with no change to the output.
+- A token embedding kept in mapped host memory, which frees its VRAM for context with no change to
+  the output: the server's default for Qwen3.5-family models on Linux whose KV pool takes free
+  memory and that run without drafting or with more than eight requests
+  (`--embedding-residency auto`), or `host` explicitly.
 
 </details>
 

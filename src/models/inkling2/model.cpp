@@ -115,6 +115,7 @@ BankBlobs expert_blobs(const artifact::Reader& reader,
         blob.zero_tail = tail;
         if (pinned) {
             blob.pinned        = parent + offset;
+            blob.pinned_device = backing.pinned_device_alias(blob.pinned, std::size_t(bytes));
             blob.pinned_region = reinterpret_cast<std::uintptr_t>(parent);
         } else {
             const auto logical = reader.directory().tensor(part.object).offset + offset;
@@ -165,13 +166,6 @@ ops::WeightInput Model::input(WeightId id) const {
     }
     const auto& use = parameter.uses.front();
     return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
-}
-
-std::pair<std::uint32_t, std::uint32_t> Model::expert_range(std::size_t rank) const {
-    if (expert_split_.empty()) { return {0, rank == 0 ? config_.num_experts : 0}; }
-    const auto ends =
-        split_shares(config_.num_experts, unit_positions(config_.num_experts, 1), expert_split_);
-    return {std::uint32_t(ends.at(rank)), std::uint32_t(ends.at(rank + 1))};
 }
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
@@ -239,8 +233,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     FrontendResources resources = bind_resources(binder, config, vision);
     Bindings b(binder);
     const bool offload = options.experts != ExpertResidency::Device;
-    // Expert parallelism: rank r holds experts [ends[r], ends[r + 1]) of every layer.
-    std::vector<std::uint64_t> ends;
+    // Expert parallelism: rank r holds owners[layer][r] of every layer.
+    ExpertOwners owners;
     if (!options.expert_split.empty()) {
         if (offload) {
             throw std::invalid_argument("--tensor-parallel divides Inkling 2's experts over the "
@@ -249,8 +243,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
         }
-        ends = split_shares(config.num_experts, unit_positions(config.num_experts, 1),
-                            options.expert_split);
+        owners = place_experts(config.num_experts, config.num_hidden_layers,
+                               split_shares(config.num_experts,
+                                            unit_positions(config.num_experts, 1),
+                                            options.expert_split),
+                               options.expert_counts);
+    } else if (!options.expert_counts.empty()) {
+        throw std::invalid_argument("Inkling 2: an expert placement needs expert parallelism");
     } else if (device.size() != 1) {
         throw std::invalid_argument("Inkling 2 runs on one device, or divides its experts over "
                                     "several with --tensor-parallel");
@@ -332,11 +331,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         ": streamed GGUF experts require an activation policy and no auxiliaries");
                 }
             }
-        } else if (!ends.empty()) {
-            using Piece = qwen3_5::loading::ParameterPiece;
-            for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
-                const Piece gate_up{Piece::Cut::Rows, {{ends[r] * 2 * w, ends[r + 1] * 2 * w}}};
-                const Piece down{Piece::Cut::Rows, {{ends[r] * h, ends[r + 1] * h}}};
+        } else if (!owners.empty()) {
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                const auto gate_up = qwen3_5::loading::expert_rows(owners[i][r], 2 * w);
+                const auto down    = qwen3_5::loading::expert_rows(owners[i][r], h);
                 moe.gate_up_shares.push_back(
                     b.piece(m + "gate_up", {e * 2 * w, h}, {m + "input"}, {}, r, gate_up));
                 moe.down_shares.push_back(
@@ -532,8 +530,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.artifact_id     = reader.artifact_id();
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
-    auto backing = artifact::materialize(reader, std::move(materialization), device, observer,
-                                         nullptr, {.files_after_bytes = options.expert_host_bytes});
+    auto backing         = artifact::materialize(
+        reader, std::move(materialization), device, observer, nullptr,
+        {.files_after_bytes    = options.expert_host_bytes,
+         .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     std::vector<ExpertBanks> expert_banks;
     for (const auto& reference : expert_references) {
@@ -568,7 +568,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
     model->expert_residency_ = options.experts;
-    model->expert_split_     = options.expert_split;
+    model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(expert_banks);
     model->vision_config_    = std::move(vision_config);
     model->vision_           = std::move(vision_weights);

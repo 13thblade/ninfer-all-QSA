@@ -46,12 +46,15 @@ struct ExecutionCore {
     bool fast_prefill_kernel = false;
     // --qsa-prefill: let the QSA sparse branch run prefill too; false keeps prefill dense.
     bool qsa_prefill = false;
-    std::uint32_t mtp_attention_window = 0;
+    MtpAttentionWindow mtp_attention_window;
     NativeExpertRuntime* experts = nullptr;
     // Null without LoRA adapters or control vectors.
     const SteeringView* steering = nullptr;
     // --qwen38-27b-qsa: the full-attention layers' indexer state; null without the flag.
     qwen3_5::QsaIndexerState* qsa_indexer = nullptr;
+    // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead). Last so the
+    // sparse branch's call sites, which end at `qsa_indexer`, keep their positional initialisers.
+    ExpertReadAhead* read_ahead = nullptr;
 };
 
 // The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,
@@ -132,6 +135,8 @@ struct OrdinaryBatchContext {
     std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views;
     // --qwen38-27b-qsa: the lane of each batch row, in row order; empty without the flag.
     std::span<const std::uint32_t> sequence_lanes;
+    // Under MTP: its cache, where the MTP layer writes each row's KV at the round's position.
+    const qwen3_5::PagedKVCache* mtp_cache = nullptr;
 };
 
 struct MtpBatchContext {

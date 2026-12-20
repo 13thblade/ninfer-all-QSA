@@ -4,6 +4,7 @@
 #include "ggml_bridge.h"
 #include "ggml_bridge_mmq_launch.cuh"
 #include "ggml_bridge_vec_launch.cuh"
+#include "matrix_activation.cuh"
 #include "q8_1_value.cuh"
 
 #include "../../common/device_tier.h"
@@ -18,6 +19,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 
 // ggml's GGML_ABORT/GGML_ASSERT land here; only the vendored headers' own invariants reach it.
@@ -99,7 +101,7 @@ __launch_bounds__(kQuantizeThreads) __global__
             xi = x[std::int64_t(from) * k + i];
             if (scale != nullptr) { xi = __fmul_rn(xi, scale[i]); }
         }
-        quantize_q8_1_value(xi, i, column, qs, ds, k, transposed);
+        quantize_q8_1_value<false>(xi, i, column, qs, ds, k, transposed);
     }
 }
 
@@ -352,56 +354,19 @@ VecArgs vector_args(const void* weight, std::int64_t row_bytes, int rows, int k,
 
 constexpr int kMatrixQuantizeThreads = 128;
 
+static_assert(sizeof(block_q8_1_mmq) == sizeof(matrix_detail::Block));
+static_assert(int(MMQ_Q8_1_DS_LAYOUT_D4) == matrix_detail::kD4 &&
+              int(MMQ_Q8_1_DS_LAYOUT_DS4) == matrix_detail::kDS4 &&
+              int(MMQ_Q8_1_DS_LAYOUT_D2S6) == matrix_detail::kD2S6);
+
 // Values i0 .. i0 + 3 of column `column` into the matrix kernel's activation; every lane of the
 // warp takes part.
 template <mmq_q8_1_ds_layout ds_layout>
 __device__ __forceinline__ void quantize_matrix_values(float4 xi, std::int64_t i0, int column,
                                                        block_q8_1_mmq* __restrict__ y,
                                                        int columns) {
-    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
-
-    const std::int64_t k_block = i0 / QK8_1_MMQ;
-    const std::int64_t iqs     = i0 % QK8_1_MMQ;
-
-    float amax = fabsf(xi.x);
-    amax       = fmaxf(amax, fabsf(xi.y));
-    amax       = fmaxf(amax, fabsf(xi.z));
-    amax       = fmaxf(amax, fabsf(xi.w));
-#pragma unroll
-    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-    }
-    float sum = 0.0f;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-        }
-    }
-    const float d_inv = 127.0f / amax;
-    char4 q;
-    q.x           = roundf(xi.x * d_inv);
-    q.y           = roundf(xi.y * d_inv);
-    q.z           = roundf(xi.z * d_inv);
-    q.w           = roundf(xi.w * d_inv);
-    const float d = 1.0f / d_inv;
-
-    const std::int64_t ib = k_block * columns + column;
-    reinterpret_cast<char4*>(y[ib].qs)[iqs / 4] = q;
-    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-        if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs / 16] = sum;
-            if (iqs % 64 == 0) { y[ib].d2s6[iqs / 64] = d; }
-        }
-    } else if (iqs % 32 == 0) {
-        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs / 32] = make_half2(d, sum);
-        } else {
-            y[ib].d4[iqs / 32] = d;
-        }
-    }
+    matrix_detail::quantize_values<int(ds_layout)>(
+        xi, i0, column, reinterpret_cast<matrix_detail::Block*>(y), columns);
 }
 
 // Output column c reads x column column_map[c] / column_group (c without a map), its values
@@ -923,6 +888,15 @@ __global__ void keep_experts_kernel(const std::int32_t* __restrict__ ids, int pa
     out[p]      = e >= begin && e < end ? e - shift : -1;
 }
 
+__global__ void keep_held_kernel(const std::int32_t* __restrict__ ids, int pairs,
+                                 const std::int32_t* __restrict__ held,
+                                 std::int32_t* __restrict__ out) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= pairs) { return; }
+    const int e = ids[p];
+    out[p]      = held[e] != 0 ? e : -1;
+}
+
 // Block x takes token x; each thread a run of its values over every pair of the token.
 __global__ void weighted_rows_kernel(const float* __restrict__ rows,
                                      const std::int32_t* __restrict__ ids,
@@ -952,12 +926,12 @@ __global__ void add_fixed_parts_kernel(unsigned long long* __restrict__ sums, Fi
 
 } // namespace
 
-void moe_keep_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
-                      cudaStream_t stream) {
-    if (pairs <= 0 || begin < 0 || end < begin) {
-        throw std::invalid_argument("gguf moe_keep_experts: invalid pairs or range");
+void moe_keep_experts(const std::int32_t* ids, int pairs, const std::int32_t* held,
+                      std::int32_t* out, cudaStream_t stream) {
+    if (pairs <= 0 || held == nullptr) {
+        throw std::invalid_argument("gguf moe_keep_experts: invalid pairs or flags");
     }
-    keep_experts_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(ids, pairs, begin, end, 0, out);
+    keep_held_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(ids, pairs, held, out);
     detail::check(cudaGetLastError(), "moe_keep_experts launch");
 }
 
@@ -1240,6 +1214,16 @@ __global__ void __launch_bounds__(kSm70ActivationThreads)
 
 } // namespace
 
+MoeMatrixActivation moe_matrix_activation(GgmlType type, int k) {
+    if (k <= 0 || k % 32 != 0) {
+        throw std::invalid_argument("gguf moe matrix activation: K must be whole 32-value blocks");
+    }
+    return MoeMatrixActivation{.layout   = matrix_activation_layout(type),
+                               .k        = k,
+                               .k_padded = moe_padded_k(k),
+                               .sm70     = moe_matrix_sm70()};
+}
+
 std::size_t moe_matrix_activation_bytes(int k, int pairs) {
     if (moe_matrix_sm70()) { return moe_sm70_activation_bytes(moe_padded_k(k), pairs); }
     return matrix_activation_bytes(moe_padded_k(k), pairs);
@@ -1463,6 +1447,187 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail) {
 #undef NINFER_GGUF_MOE_FITS_CASE
     return false;
 }
+
+namespace {
+
+// The vector kernel's time over the matrix kernel's for one product of routed experts: a line in
+// the call's routed rows per expert of the layer, fitted for the 9 to 64 tokens of decode calls by
+// tools/bench/gguf_moe_route_table.py over ninfer_gguf_moe_matrix_bench on an RTX 3090 (350 W,
+// PCIe 4.0 x16), November 27, 2026, at the expert shapes of Flint (k 2048 and 512), Gemma 4 26B
+// (2816 and 704, 768 for the 256-value blocks), Inkling 2 (3072 and 1152, 1280 for the 256-value
+// blocks) and DeepSeek-V4.1 (5120 and 2304). Rows sorted by type and k.
+struct MoeRouteFit {
+    GgmlType type;
+    int k;
+    float intercept;
+    float slope;
+};
+
+constexpr MoeRouteFit kMoeRouteFits[] = {
+    {GgmlType::IQ1_M, 512, 1.321F, 0.320F},
+    {GgmlType::IQ1_M, 768, 1.065F, 0.267F},
+    {GgmlType::IQ1_M, 1280, 0.696F, 0.196F},
+    {GgmlType::IQ1_M, 2048, 0.807F, 0.198F},
+    {GgmlType::IQ1_M, 2304, 0.600F, 0.132F},
+    {GgmlType::IQ1_M, 2816, 0.568F, 0.134F},
+    {GgmlType::IQ1_M, 3072, 0.753F, 0.126F},
+    {GgmlType::IQ1_M, 5120, 0.677F, 0.109F},
+    {GgmlType::IQ1_S, 512, 1.422F, 0.430F},
+    {GgmlType::IQ1_S, 768, 1.046F, 0.307F},
+    {GgmlType::IQ1_S, 1280, 0.656F, 0.205F},
+    {GgmlType::IQ1_S, 2048, 0.841F, 0.226F},
+    {GgmlType::IQ1_S, 2304, 0.556F, 0.125F},
+    {GgmlType::IQ1_S, 2816, 0.493F, 0.152F},
+    {GgmlType::IQ1_S, 3072, 0.658F, 0.126F},
+    {GgmlType::IQ1_S, 5120, 0.579F, 0.112F},
+    {GgmlType::IQ2_S, 512, 1.252F, 0.267F},
+    {GgmlType::IQ2_S, 768, 0.945F, 0.263F},
+    {GgmlType::IQ2_S, 1280, 0.647F, 0.179F},
+    {GgmlType::IQ2_S, 2048, 0.756F, 0.164F},
+    {GgmlType::IQ2_S, 2304, 0.582F, 0.100F},
+    {GgmlType::IQ2_S, 2816, 0.512F, 0.136F},
+    {GgmlType::IQ2_S, 3072, 0.655F, 0.109F},
+    {GgmlType::IQ2_S, 5120, 0.600F, 0.088F},
+    {GgmlType::IQ2_XS, 512, 2.131F, 0.436F},
+    {GgmlType::IQ2_XS, 768, 1.416F, 0.252F},
+    {GgmlType::IQ2_XS, 1280, 1.144F, 0.217F},
+    {GgmlType::IQ2_XS, 2048, 0.775F, 0.176F},
+    {GgmlType::IQ2_XS, 2816, 0.692F, 0.140F},
+    {GgmlType::IQ2_XS, 3072, 0.650F, 0.117F},
+    {GgmlType::IQ2_XXS, 512, 1.437F, 0.390F},
+    {GgmlType::IQ2_XXS, 768, 1.166F, 0.331F},
+    {GgmlType::IQ2_XXS, 1280, 0.771F, 0.221F},
+    {GgmlType::IQ2_XXS, 2048, 0.841F, 0.223F},
+    {GgmlType::IQ2_XXS, 2304, 0.690F, 0.115F},
+    {GgmlType::IQ2_XXS, 2816, 0.641F, 0.164F},
+    {GgmlType::IQ2_XXS, 3072, 0.764F, 0.133F},
+    {GgmlType::IQ2_XXS, 5120, 0.700F, 0.103F},
+    {GgmlType::IQ3_S, 512, 1.253F, 0.281F},
+    {GgmlType::IQ3_S, 768, 0.967F, 0.273F},
+    {GgmlType::IQ3_S, 1280, 0.748F, 0.176F},
+    {GgmlType::IQ3_S, 2048, 0.797F, 0.144F},
+    {GgmlType::IQ3_S, 2816, 0.592F, 0.145F},
+    {GgmlType::IQ3_S, 3072, 0.685F, 0.111F},
+    {GgmlType::IQ3_XXS, 512, 1.358F, 0.331F},
+    {GgmlType::IQ3_XXS, 768, 1.097F, 0.288F},
+    {GgmlType::IQ3_XXS, 1280, 0.787F, 0.195F},
+    {GgmlType::IQ3_XXS, 2048, 0.846F, 0.186F},
+    {GgmlType::IQ3_XXS, 2816, 0.646F, 0.147F},
+    {GgmlType::IQ3_XXS, 3072, 0.767F, 0.123F},
+    {GgmlType::IQ4_NL, 512, 0.884F, 0.259F},
+    {GgmlType::IQ4_NL, 704, 0.726F, 0.198F},
+    {GgmlType::IQ4_NL, 1152, 0.516F, 0.123F},
+    {GgmlType::IQ4_NL, 2048, 0.563F, 0.151F},
+    {GgmlType::IQ4_NL, 2816, 0.460F, 0.094F},
+    {GgmlType::IQ4_NL, 3072, 0.503F, 0.093F},
+    {GgmlType::IQ4_XS, 512, 0.944F, 0.221F},
+    {GgmlType::IQ4_XS, 768, 0.702F, 0.209F},
+    {GgmlType::IQ4_XS, 1280, 0.533F, 0.130F},
+    {GgmlType::IQ4_XS, 2048, 0.563F, 0.146F},
+    {GgmlType::IQ4_XS, 2816, 0.457F, 0.096F},
+    {GgmlType::IQ4_XS, 3072, 0.513F, 0.089F},
+    {GgmlType::NVFP4, 512, 1.050F, 0.288F},
+    {GgmlType::NVFP4, 704, 0.792F, 0.192F},
+    {GgmlType::NVFP4, 1152, 0.638F, 0.140F},
+    {GgmlType::NVFP4, 2048, 0.655F, 0.133F},
+    {GgmlType::NVFP4, 2816, 0.621F, 0.105F},
+    {GgmlType::NVFP4, 3072, 0.587F, 0.089F},
+    {GgmlType::Q2_0, 512, 1.264F, 0.359F},
+    {GgmlType::Q2_0, 704, 0.902F, 0.245F},
+    {GgmlType::Q2_0, 1152, 0.654F, 0.151F},
+    {GgmlType::Q2_0, 2048, 0.762F, 0.184F},
+    {GgmlType::Q2_0, 2816, 0.634F, 0.126F},
+    {GgmlType::Q2_0, 3072, 0.700F, 0.116F},
+    {GgmlType::Q2_K, 512, 1.101F, 0.231F},
+    {GgmlType::Q2_K, 768, 0.676F, 0.129F},
+    {GgmlType::Q2_K, 1280, 0.609F, 0.100F},
+    {GgmlType::Q2_K, 2048, 0.491F, 0.102F},
+    {GgmlType::Q2_K, 2816, 0.353F, 0.068F},
+    {GgmlType::Q2_K, 3072, 0.417F, 0.072F},
+    {GgmlType::Q3_K, 512, 1.849F, 0.534F},
+    {GgmlType::Q3_K, 768, 1.512F, 0.425F},
+    {GgmlType::Q3_K, 1280, 1.058F, 0.304F},
+    {GgmlType::Q3_K, 2048, 1.018F, 0.275F},
+    {GgmlType::Q3_K, 2816, 0.848F, 0.221F},
+    {GgmlType::Q3_K, 3072, 1.001F, 0.143F},
+    {GgmlType::Q4_0, 512, 0.912F, 0.219F},
+    {GgmlType::Q4_0, 704, 0.726F, 0.194F},
+    {GgmlType::Q4_0, 1152, 0.516F, 0.117F},
+    {GgmlType::Q4_0, 2048, 0.582F, 0.130F},
+    {GgmlType::Q4_0, 2816, 0.460F, 0.088F},
+    {GgmlType::Q4_0, 3072, 0.509F, 0.091F},
+    {GgmlType::Q4_K, 512, 0.919F, 0.233F},
+    {GgmlType::Q4_K, 768, 0.785F, 0.186F},
+    {GgmlType::Q4_K, 1280, 0.587F, 0.127F},
+    {GgmlType::Q4_K, 2048, 0.633F, 0.152F},
+    {GgmlType::Q4_K, 2816, 0.530F, 0.087F},
+    {GgmlType::Q4_K, 3072, 0.590F, 0.088F},
+    {GgmlType::Q5_0, 512, 0.860F, 0.181F},
+    {GgmlType::Q5_0, 704, 0.722F, 0.155F},
+    {GgmlType::Q5_0, 1152, 0.522F, 0.106F},
+    {GgmlType::Q5_0, 2048, 0.552F, 0.142F},
+    {GgmlType::Q5_0, 2816, 0.481F, 0.077F},
+    {GgmlType::Q5_0, 3072, 0.516F, 0.082F},
+    {GgmlType::Q5_K, 512, 0.972F, 0.234F},
+    {GgmlType::Q5_K, 768, 0.840F, 0.194F},
+    {GgmlType::Q5_K, 1280, 0.629F, 0.139F},
+    {GgmlType::Q5_K, 2048, 0.654F, 0.113F},
+    {GgmlType::Q5_K, 2816, 0.590F, 0.086F},
+    {GgmlType::Q5_K, 3072, 0.559F, 0.091F},
+    {GgmlType::Q6_K, 512, 0.977F, 0.204F},
+    {GgmlType::Q6_K, 768, 0.856F, 0.173F},
+    {GgmlType::Q6_K, 1280, 0.687F, 0.118F},
+    {GgmlType::Q6_K, 2048, 0.645F, 0.151F},
+    {GgmlType::Q6_K, 2816, 0.633F, 0.091F},
+    {GgmlType::Q6_K, 3072, 0.614F, 0.074F},
+    {GgmlType::Q8_0, 512, 0.596F, 0.119F},
+    {GgmlType::Q8_0, 704, 0.485F, 0.101F},
+    {GgmlType::Q8_0, 1152, 0.392F, 0.060F},
+    {GgmlType::Q8_0, 2048, 0.441F, 0.072F},
+    {GgmlType::Q8_0, 2816, 0.422F, 0.030F},
+    {GgmlType::Q8_0, 3072, 0.416F, 0.051F},
+};
+
+} // namespace
+
+double moe_vector_matrix_ratio(GgmlType type, int k, std::int64_t pairs, std::int64_t experts) {
+    if (!has_matrix_kernel(type) && type != GgmlType::IQ1_M) { return 0.0; }
+    const MoeRouteFit* below = nullptr;
+    const MoeRouteFit* above = nullptr;
+    for (const MoeRouteFit& fit : kMoeRouteFits) {
+        if (fit.type != type) { continue; }
+        if (fit.k <= k) {
+            below = &fit;
+        } else if (above == nullptr) {
+            above = &fit;
+        }
+    }
+    if (below == nullptr && above == nullptr) { return std::numeric_limits<double>::infinity(); }
+    const double rows = static_cast<double>(pairs) / static_cast<double>(std::max<std::int64_t>(experts, 1));
+    const auto at     = [&](const MoeRouteFit& fit) {
+        return static_cast<double>(fit.intercept) + static_cast<double>(fit.slope) * rows;
+    };
+    if (below == nullptr) { return at(*above); }
+    if (above == nullptr) { return at(*below); }
+    const double w = static_cast<double>(k - below->k) / static_cast<double>(above->k - below->k);
+    return (1.0 - w) * at(*below) + w * at(*above);
+}
+
+bool moe_vector_call_pays(GgmlType gate_up, GgmlType down, int hidden, int width,
+                          std::int64_t pairs, std::int64_t experts) {
+    const BlockShape g = block_shape(gate_up);
+    const BlockShape d = block_shape(down);
+    // The matrix kernel's time follows the products' weights: [gate; up] has 2 x width rows over
+    // hidden, down hidden rows over width.
+    const double gate_up_bytes =
+        2.0 * width * hidden * static_cast<double>(g.bytes) / static_cast<double>(g.elements);
+    const double down_bytes =
+        static_cast<double>(hidden) * width * static_cast<double>(d.bytes) / static_cast<double>(d.elements);
+    return gate_up_bytes * moe_vector_matrix_ratio(gate_up, hidden, pairs, experts) +
+               down_bytes * moe_vector_matrix_ratio(down, width, pairs, experts) <=
+           gate_up_bytes + down_bytes;
+}
+
 
 void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
                         int max_active, int pairs, bool tail, const void* activation, float* out,

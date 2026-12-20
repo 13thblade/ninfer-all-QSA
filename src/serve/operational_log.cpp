@@ -363,6 +363,10 @@ OperationalRecord render_request_done(const RequestLogContext& context,
             << product::format_pretty_count(outcome.bad_words.dropped_tokens) << " dropped, "
             << product::format_pretty_duration(outcome.bad_words.rewind_seconds);
     }
+    if (outcome.kv_parks != 0) {
+        out << " | parked " << product::format_pretty_count(outcome.kv_parks)
+            << (outcome.kv_parks == 1 ? " time" : " times");
+    }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 
@@ -606,6 +610,19 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                           : " | expert cache " +
                                 product::format_pretty_bytes(stage.expert_cache_bytes));
     }
+    if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
+        logger_->info("embedding | pinned host memory, read in place");
+    }
+    if (memory.kv_host_tier_pages != 0) {
+        logger_->info("KV host tier | last {} pages ({} tokens) in {} of pinned host memory, read "
+                      "in place",
+                      memory.kv_host_tier_pages,
+                      memory.kv_capacity_page_groups == 0
+                          ? std::uint64_t{0}
+                          : std::uint64_t(memory.kv_host_tier_pages) * memory.kv_capacity /
+                                memory.kv_capacity_page_groups,
+                      product::format_pretty_bytes(memory.kv_host_tier_bytes));
+    }
 
     if (engine.qwen38_27b_qsa) {
         // The artifact's own budget no longer decides the window once the flag is set, so name the
@@ -668,6 +685,13 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                       "slots {}",
                       product::format_pretty_bytes(memory.host_kv_capacity_bytes), disk,
                       file.empty() ? std::string("off") : file.string(), engine.max_concurrency);
+        if (memory.host_cache_refused_bytes != 0) {
+            logger_->warn("context cache | the host refused to pin {} of the host images' budget, "
+                          "which keeps {}: Windows and WSL2 charge page-locked memory, experts "
+                          "in host memory included, to the GPU's shared memory segment",
+                          product::format_pretty_bytes(memory.host_cache_refused_bytes),
+                          product::format_pretty_bytes(memory.host_kv_capacity_bytes));
+        }
     } else if (cache.enabled) {
         // Report what was actually pinned, not what was requested: on Windows the host KV cache
         // is clamped against free VRAM at startup (program_impl.h), and can land at zero while

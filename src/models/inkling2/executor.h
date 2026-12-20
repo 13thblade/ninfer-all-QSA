@@ -35,6 +35,7 @@
 #include "models/inkling2/kv_format.h"
 #include "models/inkling2/model.h"
 #include "ninfer/model_enums.h"
+#include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
 
@@ -69,6 +70,11 @@ struct ExecutorOptions {
     // sliding-window visits share the last pass's ring and its checkpoint the same way. The
     // convolution histories stay every visit's own.
     LoopKvCache loop_kv = LoopKvCache::PerPass;
+    // LoopCD-Hidden (--loop-cd-omega, --loop-cd-ref): at the end of the last pass's core, the
+    // current state and the pass's core blocks extrapolated by loop_cd_omega from those of pass
+    // loop_cd_reference (0: the first; kernels::loop_contrast), for every row. 0: off, the model's.
+    float loop_cd_omega             = 0.0F;
+    std::uint32_t loop_cd_reference = 0;
     // Proposed tokens a verification may carry per sequence after its anchor (0: no
     // verification); a verification's rows, the anchors and drafts of all its sequences, are at
     // most 8.
@@ -82,6 +88,9 @@ struct ExecutorOptions {
     // Drafts with the model's DFlash2 drafter (Model::dflash2(); draft_tokens of them at most, its
     // block less one).
     bool dflash2 = false;
+    // --gumbel-sampling: draft() may take samplers, whose rows' DSpark drafter then draws its
+    // drafts (runtime/contract/draft_sampling.h).
+    bool sampled_drafts = false;
     // Prompt calls may carry images (a model loaded with its vision tower): the most patches an
     // image has, which sizes the tower's scratch. 0: text only.
     std::uint32_t vision_max_patches = 0;
@@ -94,6 +103,10 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // Host or disk experts: the route bias toward the experts the device holds of decode and
+    // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
+    float expert_route_bias         = 0.0F;
+    bool expert_route_bias_prompts  = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
 };
@@ -135,6 +148,14 @@ struct ImageRows {
     std::span<const std::uint16_t> embeddings;
 };
 
+// One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
+struct PromptPiece {
+    std::uint32_t sequence = 0;
+    std::span<const std::int32_t> tokens;
+    // The logits of the piece's last token: one column of logits() each, in piece order.
+    bool logits = false;
+};
+
 class Executor {
 public:
     // Logit rows forward() may leave at once.
@@ -159,9 +180,15 @@ public:
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     [[nodiscard]] std::string expert_cpu_description() const;
-    // Runs up to prefill_chunk tokens at the sequence's next positions and leaves the logits of the
+    // Prompt tokens one forward() may take: prefill_chunk, or with host or disk experts a span of
+    // several chunks (as many as memory allows beside the expert cache), which forward() runs
+    // visit by visit so that each visit's missing experts cross the bus once for all of them.
+    [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // Runs up to prompt_step() tokens at the sequence's next positions and leaves the logits of the
     // last `logit_rows` (at most kMaxLogitRows) in logits(). `images` (in row order) put encoded
-    // image rows in place of their tokens' embeddings.
+    // image rows in place of their tokens' embeddings. A call of more than prefill_chunk tokens (a
+    // span) carries no images, its logit rows lie in its last chunk, and each of its chunks
+    // computes the bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {});
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
@@ -174,6 +201,16 @@ public:
     void forward_prompt_branches(std::uint32_t sequence, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
+    // Text prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in
+    // one pass, each piece at its sequence's next positions as forward() runs it: the products,
+    // depth mixes, controllers, routers and experts take every piece's rows in one call, the
+    // convolutions, keys, values and attention each piece's own sequence. A row's arithmetic
+    // follows the call's width, as in a decode step of several sequences. Leaves one logit column
+    // per piece that wants it, in piece order.
+    void forward_pieces(std::span<const PromptPiece> pieces);
+    // Whether forward_pieces() runs: not with a DSpine or DFlash2 drafter, whose pass keeps one
+    // sequence's rows.
+    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
@@ -185,9 +222,13 @@ public:
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
     // The drafter's greedy drafts of the `k` positions after each sequence's anchor and each
     // draft's probability under it, sequence-major; returns once they are on the host. DSpark runs
-    // one block per sequence. A block needs a committed token before it.
+    // one block per sequence. A block needs a committed token before it. With sampled_drafts and
+    // `configs`, a DSpark row whose config samples draws its draft i among its candidates with
+    // that config at the key lengths[j] + i + 1 instead.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> configs = {},
+               std::span<const std::int32_t> lengths       = {});
     // A block drafter (DSpark, DFlash2): the drafts its block proposes a round, its block less one
     // (0 without one).
     [[nodiscard]] std::uint32_t block_drafts() const noexcept;

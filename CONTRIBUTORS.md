@@ -28,6 +28,8 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [lededev](https://github.com/lededev) | The `sm_89` FP8 fast prompt kernel with a shared split-merge route, and the HTTP graceful stop (`POST /shutdown` behind `--admin-token`) | [#333](https://github.com/iamwavecut/ninfer-all/pull/333), [#414](https://github.com/iamwavecut/ninfer-all/pull/414) |
 | [cedrik-fuoco](https://github.com/cedrik-fuoco) | The CUDA Graph reserve of Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 charged only where the graphs run, and the Inkling 2 Mini field report on an 8 GB RTX 3070 Ti under Windows 11 | [#467](https://github.com/iamwavecut/ninfer-all/pull/467) |
 | [hksdpc255](https://github.com/hksdpc255) | The built-in device profiles compiled by Clang with libstdc++ | [#474](https://github.com/iamwavecut/ninfer-all/pull/474) |
+| [volkermauel](https://github.com/volkermauel) (Volker Mauel) | Inkling 2's int8 and rk8v4 key and value plane stores in one launch, and its key and value taps in one batch | [#473](https://github.com/iamwavecut/ninfer-all/pull/473) |
+| [hshamilt](https://github.com/hshamilt) (Howard S. Hamilton) | Flash-Next and Edge0 host experts read by kernels at the pinned block's device address under WDDM, which ended their startup fault on Windows | [#478](https://github.com/iamwavecut/ninfer-all/pull/478) |
 
 ## Work carried from other forks
 
@@ -102,6 +104,12 @@ two-stage GDN prefill, parallel query tiles, MX FP8 MMA and Minnnn's column-band
   DSpine support follows Tencent's reference implementation
   ([Tencent/DSpine](https://github.com/Tencent/DSpine), Apache-2.0) and its paper,
   [arXiv 2609.36173](https://arxiv.org/abs/2609.36173).
+- The Gemma 4 31B heretic artifact combines coder3101's heretic tune of Google's Gemma 4 31B it
+  (made with p-e-w's [Heretic](https://github.com/p-e-w/heretic)) in mradermacher's i1-IQ4_XS GGUF,
+  manateelazycat's DFlash drafter and Hikari07jp's DSpark drafter, built on z-lab's
+  gemma-4-31B-it-DFlash, all Apache-2.0. The drafters follow z-lab's DFlash drafter
+  ([z-lab/dflash](https://github.com/z-lab/dflash)); DSpark adds Hikari07jp's Markov head
+  ([hikarioyama/dspark-gemma4-31b](https://github.com/hikarioyama/dspark-gemma4-31b)).
 - The SiLU shared by the GPU's GGUF expert kernels and the CPU's expert products evaluates e^x with
   the single-precision polynomial of Stephen L. Moshier's Cephes Math Library.
 - llama.cpp's GGUF block kernels are vendored in `third_party/ggml-quants` under their MIT license;

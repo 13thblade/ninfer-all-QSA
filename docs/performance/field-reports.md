@@ -12,9 +12,14 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4090, 24 GB | Windows | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | Qwen Code sessions with DFlash2 5 and 7 | [RTX 4090: DFlash2](#rtx-4090-qwen-code-with-dflash2) |
 | RTX 4090, 24 GB | Windows | Swift Qwen3.8 GSQ-RCO IQ3_S | agent traffic with MTP 3, four lanes and the hybrid prefix cache | [RTX 4090: MTP 3](#rtx-4090-agent-traffic-with-mtp-3-and-the-hybrid-prefix-cache) |
 | RTX 4080 and RTX 4090 | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S | Hermes Desktop | [RTX 4080 and 4090](#rtx-4080-and-rtx-4090-windows-11) |
+| RTX 4090, 24 GB | not given | Qwen3.8-27B UD-Q3_K_XL, GSQ-RCO IQ3_S | llmprobe's hard suite, 50 questions | [RTX 4090: llmprobe](#rtx-4090-llmprobe-hard-suite) |
 | RTX 5060 Ti, 16 GB, two and four | Linux | Qwen3.8-27B NVFP4 | `--tensor-parallel` prompts to 28.8K tokens, KV capacity | [RTX 5060 Ti](#rtx-5060-ti-two-and-four-cards) |
 | Tesla T10, 16 GB, two | Linux | Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` without peer access, retrieval prompts to 261,760 tokens, against llama.cpp | [Tesla T10](#tesla-t10-two-cards) |
 | RTX 3070 Ti, 8 GB | Windows 11 | Inkling 2 Mini UD-IQ4_XS | experts in host memory, the largest context with `rk4v4`, a 168K-token retrieval prompt | [RTX 3070 Ti](#rtx-3070-ti-windows-11) |
+| RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
+| RTX 5070, 12 GB; RTX 5060 Ti, 16 GB | Windows | Inkling 2 Mini UD-IQ4_XS, UD-Q4_K_XL | experts in host memory: CUDA Graphs, eager rates over two releases, the window | [RTX 5070 and RTX 5060 Ti](#rtx-5070-and-rtx-5060-ti-windows) |
+| RTX 4090, 24 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ3_S | an 8,192-token prompt with experts on the GPU, across restarts | [RTX 4090: WSL2](#rtx-4090-wsl2) |
+| RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -131,6 +136,19 @@ that would not fit beside them. DFlash2 5 fits an 8,192-token window with this a
 **WSL.** After `kill -9` of a running server, about 235 MiB of device memory stayed allocated
 inside WSL until `wsl --shutdown`, and later startups failed by that margin. A SIGTERM stop returned
 it.
+
+**Inkling 2 with host experts**, 29 November 2026
+([#357](https://github.com/iamwavecut/ninfer-all/issues/357)): build `2026-11-04.3-382-ga7a33151`,
+WSL2 kernel 6.18.33.2, Inkling 2 Mini UD-IQ4_XS with CUDA Graphs. Graphs were ready in 4.4 to 4.6 s
+over three starts, with 65,536 and with 131,072 tokens; a 9,338-token prompt prefilled at 2.39K tok/s
+and decoded at 116.5 tok/s. In the same report the model pinned 13,385 MiB of experts, and the
+default 8,192 MiB host context cache then failed the start with `cudaHostRegister failed: out of
+memory` while 26.8 GB of RAM were free; 2,048 MiB failed too, and only `--host-cache-mib 0`
+started. The reporter puts WSL2's pinned-memory ceiling at about 13 to 14 GiB, which neither
+`ulimit -l` nor `LimitMEMLOCK=infinity` moves. Since
+[PR #559](https://github.com/iamwavecut/ninfer-all/pull/559) a part the host refuses gives up to
+4 GiB of the experts' pins back, and the context cache keeps what it could pin
+([Windows build](../build-windows.md#build)).
 
 ## RTX 4090: Qwen Code with DFlash2
 
@@ -296,6 +314,24 @@ Reported by @jabbor in [iamwavecut/ninfer-all#70](https://github.com/iamwavecut/
 each machine with 64 GB of RAM, served to Hermes Desktop. The reporter found it much faster than
 llama.cpp, with larger contexts. The report gives no rates.
 
+## RTX 4090: llmprobe hard suite
+
+Reported by @lin16303 in
+[iamwavecut/ninfer-all#471](https://github.com/iamwavecut/ninfer-all/issues/471), 25 November
+2026: [llmprobe](https://github.com/ddalcu/llmprobe) `--eval --eval-suite hard` on an RTX 4090, 50
+questions from GPQA Diamond, SuperGPQA, AIME 2025 and COMPSEC subsets, against two Qwen3.8-27B
+artifacts. llmprobe reports the decode rate and the time to the first token for information only.
+
+| Artifact | Decode | First token | Correct | Out of tokens | Tokens in / out | Wall time |
+|---|---:|---:|---:|---:|---:|---:|
+| Unsloth's UD-Q3_K_XL, converted by the reporter with `tools.convert` | 143.6 tok/s | 85 ms | 41 / 50 | 2 | 129,258 / 590,283 | 70 min 51 s |
+| `Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3` | 153.8 tok/s | 81 ms | 38 / 50 | 7 | 129,296 / 785,371 | 86 min 7 s |
+
+Three questions (6 points) separate the two scores; the standard error of the difference between
+two independent 50-question scores at these rates is about 8 points, and the report has no
+per-question results for a paired comparison. The OS, build, command, drafter, sampling settings and
+power limit are not in the report.
+
 ## RTX 5060 Ti, two and four cards
 
 Reported by @sean640112 and @mmknet2025 in
@@ -408,9 +444,9 @@ ninfer-serve Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling-2-mini
   --host 127.0.0.1 --port 8094 --max-context 243200 --kv-dtype rk4v4 --expert-residency host
 ```
 
-Under WDDM Inkling 2 runs its passes with host experts eagerly, without CUDA Graphs
-([Windows build](../build-windows.md#build)). The build measured here kept no memory free beside
-them; the merged change keeps 64 MiB free for kernels CUDA loads at their first launch, about 7,500
+The build measured here ran Inkling 2's passes with host experts eagerly under WDDM, without CUDA
+Graphs, and kept no memory free beside them. Inkling 2 now keeps its CUDA Graphs there
+([Windows build](../build-windows.md#build)) and the 320 MiB it keeps free for them, about 37,400
 tokens of `rk4v4` context (8.75 KiB a token) below the ceiling measured here.
 
 - **Largest context.** On the 128-token grid the largest `--max-context` that started was 243,200
@@ -423,6 +459,161 @@ tokens of `rk4v4` context (8.75 KiB a token) below the ceiling measured here.
 
 The CPU, host memory, driver version and power limit are not in the report. Prefill and decode at
 other prompt lengths and the other KV formats were not measured.
+
+## RTX 3060, WSL2
+
+Reported by @NeuroCloud-Activate in
+[iamwavecut/ninfer-all#500](https://github.com/iamwavecut/ninfer-all/issues/500), 27 November 2026.
+
+- RTX 3060 12 GB (`sm_86`), Windows 11, Docker Desktop with WSL2; the published CUDA 13.4 images
+  and source builds with `ARCHS=86`.
+- Inkling 2 Mini converted from ISTA-DASLab's GSQ-RCO IQ2_S GGUF, its perplexity checked against the
+  published artifact's.
+
+```bash
+ninfer-serve Inkling-2-Mini-GSQ-RCO-IQ2_S-ninfer.ninfer --max-context 32768 --kv-dtype rk4v4 \
+  --loop-kv last-full --expert-residency host --expert-cache-mib 4480 \
+  --spec dflash2 --draft-tokens 6 --lookup-ngram 3
+```
+
+One 3,038-token prompt, nothing reused, one request at a time:
+
+| Build | Prefill (tok/s) | TTFT (s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| `9ba127602246` image | 1,153.0 | 2.63 | 117.7 |
+| `2a981ff602aa`, source build, three flag variants | 780.3 to 877.7 | 3.46 to 3.89 | 109.2 to 137.4 |
+| `9ba127602246` + the reporter's serve patch, `--loop-kv per-pass` | 1,178 | 2.58 | 107 |
+| `2a981ff602aa` + the same patch | 883 | 3.44 | 112 |
+
+The newer build delivers host experts with CUDA Graphs under WSL2, its copies running as a kernel
+([Windows build](../build-windows.md#build)); the older one ran those passes eagerly with the copy
+engine. The runs were short and not interleaved, so the reporter treats the percentages as
+approximate.
+
+## RTX 5070 and RTX 5060 Ti, Windows
+
+Reported by @Vikrant-Aleph and @AbdulrahmanHashem in
+[iamwavecut/ninfer-all#444](https://github.com/iamwavecut/ninfer-all/issues/444), 27 and
+28 November 2026. Both run the published Windows CUDA 13.4 packages with Inkling 2 Mini's experts in
+host memory.
+
+| | Vikrant-Aleph | AbdulrahmanHashem |
+|---|---|---|
+| Card | RTX 5070 12 GB | two RTX 5060 Ti 16 GB, one used unless noted |
+| Host | Core i5-14600K, 32 GB DDR5-6000 | Ryzen 5 3600, B450 |
+| Release | 2026-11-27.5 (`4a714474d527`), against 2026-11-22.5 | 2026-11-27.4 (`8d38e4f`) |
+| Artifact | `Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer` | `Inkling-2-Mini-UD-Q4_K_XL-ninfer-v3.ninfer` |
+
+**CUDA Graphs.** Vikrant-Aleph's `ninfer_bench` run with graphs (`-p 2048,10000 -n 128
+-pg 10000,128 -r 3 --warmup 1 --max-ctx 10240 --kv-dtype bf16 --expert-residency host
+--expert-cache-mib auto --expert-dma-share auto --expert-cpu-threads 10`) ended after 120 s, its
+worker waiting on a CUDA Graph launch with no host service answering; with `--no-cuda-graph` the
+same command completed. AbdulrahmanHashem's `ninfer-serve` started with graphs and served
+(`--devices 1 --max-context 100000 --kv-dtype mxfp8 --host-cache-mib 4096 --wddm-evictable-budget
+--expert-residency host`). The cause of the difference is not known.
+
+**Eager rates over two releases**, Vikrant-Aleph's command with `--no-cuda-graph`, tok/s, the
+newer release over three runs:
+
+| | 2026-11-22.5 | 2026-11-27.5 |
+|---|---:|---:|
+| pp2048 | 1,518.9 | 1,101.4 ± 66.8 |
+| pp10000 | 1,416.0 | 1,109.3 ± 33.1 |
+| tg128 | 30.66 | 28.61 ± 0.68 |
+| tg128 after a 10,000-token prompt | 30.63 | 24.27 ± 3.56 |
+
+The artifact was downloaded again between the runs (16,494,910,976 bytes, then 17,230,821,888 with
+the added drafter), and the device expert cache differed (5,378 and 5,694 MiB), so the reporter
+does not read it as a controlled comparison. 2026-11-27.5 copied host experts with a kernel under
+WDDM also without graphs; since [PR #557](https://github.com/iamwavecut/ninfer-all/pull/557) the
+eager path copies with the copy engine again ([Windows build](../build-windows.md#build)).
+
+**The window and the prompt chunk.** AbdulrahmanHashem's 13.2K-token agent prompts with DSpark 3
+(the default), mxfp8 KV, one sequence:
+
+| `--max-context` | Prompt chunk | Expert cache | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 100,000 | 2,048 | 7,528 MiB | 669.7 | 25.6 |
+| 300,000 | 2,048 | 7,570 MiB | 639.1 | 21.9 |
+| 500,000 | 512 | 8,486 MiB | 102 to 205 in the `throughput` lines | |
+
+At 500,000 tokens the 2,048-token chunk's workspace did not fit beside the KV the window may grow
+to, so the Engine took 512-token chunks (`workspace 418 MiB`); 2026-11-27.4 predates the prompt
+spans of [PR #533](https://github.com/iamwavecut/ninfer-all/pull/533). Without `--spec`, at
+100,000 tokens, the `throughput` lines show 819 tok/s of prefill. Device experts on one card failed
+with `cudaMalloc failed: out of memory` (16.4 GiB of weights); since
+[PR #556](https://github.com/iamwavecut/ninfer-all/pull/556) that refusal names the memory and
+`--expert-residency host|disk`. Both cards with `--devices 1,0 --tensor-parallel` started without
+peer access, the routed experts split 0-63 and 64-127.
+
+## RTX 4090, WSL2
+
+Reported by @Zishuo in
+[iamwavecut/ninfer-all#500](https://github.com/iamwavecut/ninfer-all/issues/500), 28 and
+29 November 2026.
+
+- RTX 4090 24 GB, Windows 11 with WSL2 (Ubuntu 24.04); the official Linux CUDA 12.9 packages.
+- `MODEL.ninfer`: a local Inkling 2 Mini GSQ-RCO IQ3_S artifact; CUDA Graphs and Vision on.
+
+```bash
+ninfer-serve MODEL.ninfer --expert-residency device \
+  --loop-kv last-full --kv-dtype rk8v4 --max-context 262144 --kv-capacity 262144 \
+  --max-concurrency 3 --spec dspark --draft-tokens 3
+```
+
+Each run sends the same 8,192 prompt token IDs with nothing reused and 384 output tokens
+(temperature 0.7, top-k 20, seed 42); the rates are the server's request timings. Startup reported
+1,024-token prompt chunks. Prefill / decode in tok/s, groups of runs on one server:
+
+| Build | Group | Prefill | Decode |
+|---|---|---|---|
+| 2026-11-27.1 (`cbb6b02`) | first run | 5,302 | 182 |
+| 2026-11-27.1 | later runs on the same server | 1,694 · 1,707 · 1,723 | 164 · 165 · 166 |
+| 2026-11-28.4 (`fffc5c7`) | fresh server | 6,248 | 190 |
+| 2026-11-28.4 | after switching production to it | 5,243 | 192 |
+| 2026-11-28.4 | an earlier session | 1,253 · 1,575 · 1,651 | 169 · 185 · 181 |
+| 2026-11-28.4 | after a restart | 2,599 · 2,707 · 2,655 | 177 · 179 · 177 |
+| 2026-11-28.4 | after a later restart | 970 · 1,023 · 991 | 94 · 111 · 99 |
+
+The experts stay on the GPU, so the host-expert copies of
+[#506](https://github.com/iamwavecut/ninfer-all/pull/506) are not involved. Restarting WSL did not
+bring the faster rate back. The runs were not interleaved, and the cause is not established; the
+[RTX 5080 report](#rtx-5080-wsl2) saw decode settle in two groups on a nearly full card under WSL2
+as well.
+
+## RTX 4080 SUPER: Inkling 2 speculation
+
+Reported by @phyrexia in
+[iamwavecut/ninfer-all#562](https://github.com/iamwavecut/ninfer-all/issues/562), 29 November 2026.
+
+- RTX 4080 SUPER 16 GB on a PCIe Gen3 x4 link, Linux, driver 580.196.07.
+- [Release 2026-11-29.6](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-11-29.6)
+  (`427692bbc0f0`), the Linux CUDA 12.9 package.
+- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3/tree/1bfa39d6ca13e2499b982ef0bd2ef303896d66eb),
+  the same target weights in every run.
+
+```bash
+ninfer-serve Inkling-2-Mini-UD-Q3_K_XL-ninfer-v3.ninfer \
+  --host 127.0.0.1 --port 8080 --max-context 8192 \
+  --max-concurrency 1 --kv-dtype mxfp8 --spec dflash2 --draft-tokens 5
+```
+
+with `--spec none`, `--spec dspark --draft-tokens 5` or `--spec dflash2 --draft-tokens 5`, one server
+for each. Tintero v0.2.1's `ik2_bench.py` (request `top_k` 64) sent 512 and 4,096 prompt tokens and
+asked for 129 output tokens, three repeats after the server reported ready; the same token IDs
+(synthetic code-review notes) in every run. Medians of the three repeats, tok/s of each phase:
+
+| Speculation | 512: prefill / decode | 4,096: prefill / decode | Peak sampled VRAM |
+|---|---:|---:|---:|
+| none | 4,038.96 / 120.76 | 4,476.08 / 116.58 | 15,563 MiB |
+| DSpark, 5 drafts | 4,046.35 / 293.96 | 3,964.62 / 289.70 | 15,579 MiB |
+| DFlash2, 5 drafts | 4,019.62 / 312.78 | 3,949.25 / 304.82 | 15,739 MiB |
+
+At 4,096 tokens the three DFlash2 decode samples ranged from 304.77 to 305.92 tok/s. DFlash2 decoded
+6.4% faster than DSpark at 512 tokens and 5.2% faster at 4,096, with 160 MiB more memory. At
+4,096 tokens both drafters measured 11.4-11.8% less prefill than no speculation; at 512 the three
+are within 0.7%. One workload of synthetic text at one sampling setting; the
+[Inkling 2 guide](../inkling2.md#dflash2) has where each drafter leads.
 
 ## Send a report
 
