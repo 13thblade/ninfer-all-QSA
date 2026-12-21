@@ -320,10 +320,10 @@ void check_append(int tokens, bool wide) {
 }
 
 #if defined(__linux__)
-void check_double_staging() {
+void check_gpu_gather() {
     const std::filesystem::path directory =
         std::filesystem::path("/var/tmp") /
-        ("ninfer_qsa_double_staging_" + std::to_string(std::random_device{}()));
+        ("ninfer_qsa_gpu_gather_" + std::to_string(std::random_device{}()));
     struct DirectoryGuard {
         std::filesystem::path path;
         ~DirectoryGuard() {
@@ -332,7 +332,8 @@ void check_double_staging() {
         }
     } guard{directory};
 
-    DeviceBuffer identity = upload(std::vector<int>{0});
+    constexpr int tokens = 192;
+    DeviceBuffer identity = upload(std::vector<int>{0, 1, 2});
     DeviceBuffer pool_memory(2 * 4 * 2 * 256 * sizeof(std::uint16_t));
     PagedKVLayerView pool{};
     pool.k_pages = Tensor(pool_memory.p, DType::BF16, {256, 4, 2, 1});
@@ -343,66 +344,68 @@ void check_double_staging() {
     QsaSsdTier::Config config;
     config.lanes = 1;
     config.layers = 2;
-    config.capacity = 64;
+    config.capacity = tokens;
     config.host_resident_positions = 128;
-    config.pages = 1;
+    config.pages = 3;
     config.heads = 2;
     config.block_budget = 4;
     config.max_tokens = 1;
     config.directory = directory.string();
-    config.identity = Tensor(identity.p, DType::I32, {1});
+    config.identity = Tensor(identity.p, DType::I32, {3});
     config.pool_template = pool;
     std::uint64_t staging_bytes = 0;
     (void)QsaSsdTier::pinned_bytes(config, &staging_bytes);
-    require(staging_bytes == 2 * 256 * 64 * 2 * 2 * sizeof(std::uint16_t),
-            "pinned byte budget does not include both staging buffers");
+    require(staging_bytes == 2 * ((64ULL << 20) + 48 * sizeof(void*)),
+            "pinned byte budget does not include the bounded gather read slots");
     QsaSsdTier tier(config, {QsaSsdTier::LayerInit{0, 1, pool}});
 
-    std::vector<unsigned char> k(4 * 2 * 256 * sizeof(std::uint16_t)), v(k.size());
-    for (std::size_t i = 0; i < k.size(); ++i) {
-        k[i] = static_cast<unsigned char>(i * 17 + 3);
-        v[i] = static_cast<unsigned char>(i * 29 + 7);
-    }
-    DeviceBuffer k_device = upload(k);
-    DeviceBuffer v_device = upload(v);
-    DeviceBuffer positions = upload(std::vector<int>{0, 1, 2, 3});
-    const Tensor k_tensor(k_device.p, DType::BF16, {256, 2, 4});
-    const Tensor v_tensor(v_device.p, DType::BF16, {256, 2, 4});
-    const Tensor position_tensor(positions.p, DType::I32, {4});
-    tier.append(k_tensor, v_tensor, position_tensor, 0, 1, nullptr, true);
+    DeviceBuffer destination_k(3 * 64 * 2 * 256 * sizeof(std::uint16_t));
+    DeviceBuffer destination_v(destination_k.bytes);
+    PagedKVLayerView destination{};
+    destination.k_pages = Tensor(destination_k.p, DType::BF16, {256, 64, 2, 3});
+    destination.v_pages = Tensor(destination_v.p, DType::BF16, {256, 64, 2, 3});
+    std::vector<int> positions(tokens);
+    std::iota(positions.begin(), positions.end(), 0);
+    DeviceBuffer position_device = upload(positions);
+    const Tensor position_tensor(position_device.p, DType::I32, {tokens});
 
-    std::vector<void*> buffers;
-    std::vector<DeviceBuffer> copies;
     for (int call = 0; call < 4; ++call) {
-        tier.load_history(0, 1, 4);
-        const PagedKVLayerView& staged = tier.staging_view(0);
-        buffers.push_back(staged.k_pages.data);
-        for (int plane = 0; plane < 2; ++plane) {
-            const auto* bytes = static_cast<const unsigned char*>(plane == 0 ? staged.k_pages.data
-                                                                            : staged.v_pages.data);
-            const auto* source = plane == 0 ? k.data() : v.data();
+        const int changed = call == 0 ? tokens : 4;
+        std::vector<unsigned char> k(tokens * 2 * 256 * sizeof(std::uint16_t), 0), v(k.size(), 0);
+        for (int t = 0; t < changed; ++t) {
             for (int h = 0; h < 2; ++h) {
-                for (int t = 0; t < 4; ++t) {
-                    const std::size_t src = static_cast<std::size_t>(h + 2 * t) * 512;
-                    const std::size_t dst = static_cast<std::size_t>(h * 64 + t) * 512;
-                    require(std::memcmp(bytes + dst, source + src, 512) == 0,
-                            "staging contents differ after buffer reuse");
+                for (int d = 0; d < 256; ++d) {
+                    const std::size_t at = (static_cast<std::size_t>(h + 2 * t) * 256 + d) * 2;
+                    k[at] = static_cast<unsigned char>(t * 17 + h * 31 + d * 3 + call);
+                    k[at + 1] = static_cast<unsigned char>(t * 7 + d + call);
+                    v[at] = static_cast<unsigned char>(t * 29 + h * 11 + d * 5 + call);
+                    v[at + 1] = static_cast<unsigned char>(t * 13 + d + call);
                 }
             }
         }
-        copies.emplace_back(staged.k_pages.bytes());
-        CUDA_CHECK(cudaMemcpyAsync(copies.back().p, staged.k_pages.data, copies.back().bytes,
-                                   cudaMemcpyHostToDevice, nullptr));
-        tier.staging_copy_issued(0, nullptr);
-        if (call == 1) {
-            require(buffers[1] != buffers[0], "second load did not select the other buffer");
-        }
-        if (call >= 2) {
-            require(buffers[call] == buffers[call - 2],
-                    "third/fourth load did not alternate back to the retired buffer");
+        DeviceBuffer k_device = upload(k);
+        DeviceBuffer v_device = upload(v);
+        const Tensor k_tensor(k_device.p, DType::BF16, {256, 2, tokens});
+        const Tensor v_tensor(v_device.p, DType::BF16, {256, 2, tokens});
+        tier.append(k_tensor.slice(2, 0, changed), v_tensor.slice(2, 0, changed),
+                    position_tensor.slice(0, 0, changed), 0, 1, nullptr, true);
+        tier.gather_history(0, 1, tokens, destination, nullptr);
+        std::vector<unsigned char> actual_k(destination_k.bytes), actual_v(destination_v.bytes);
+        CUDA_CHECK(cudaMemcpy(actual_k.data(), destination_k.p, actual_k.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(actual_v.data(), destination_v.p, actual_v.size(), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < changed; ++t) {
+            for (int h = 0; h < 2; ++h) {
+                for (int d = 0; d < 256; ++d) {
+                    const std::size_t at = (static_cast<std::size_t>(h + 2 * t) * 256 + d) * 2;
+                    const std::size_t dst =
+                        (static_cast<std::size_t>(t / 64 * 2 + h) * 64 * 256 + (t % 64) * 256 + d) * 2;
+                    require(actual_k[dst] == k[at] && actual_k[dst + 1] == k[at + 1] &&
+                                actual_v[dst] == v[at] && actual_v[dst + 1] == v[at + 1],
+                            "GPU gather bytes differ from the CPU oracle");
+                }
+            }
         }
     }
-    CUDA_CHECK(cudaStreamSynchronize(nullptr));
 }
 #endif
 
@@ -418,9 +421,9 @@ int run() {
     check_append(68, false);
     check_append(16, true);
 #if defined(__linux__)
-    check_double_staging();
+    check_gpu_gather();
 #endif
-    std::cout << "QSA SSD collect, append and double-staging checks PASS\n";
+    std::cout << "QSA SSD collect, append and GPU gather checks PASS\n";
     return 0;
 }
 

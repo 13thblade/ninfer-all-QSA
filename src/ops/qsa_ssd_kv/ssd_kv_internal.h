@@ -38,6 +38,10 @@ void launch_append_bf16(const void* k, const void* v, const void* positions, int
                         QsaSsdHotMap map, QsaSsdRecordLayout layout, unsigned char* hot_base,
                         const std::int32_t* reserved, int reserved_count, cudaStream_t stream);
 
+void launch_gather_bf16(const unsigned char* const* sources, int blocks,
+                        QsaSsdRecordLayout layout,
+                        void* k, void* v, cudaStream_t stream);
+
 // Wide route: token_slots has kAppendBatchTokens entries followed by one reserved-used word.
 void launch_append_bf16_wide(const void* k, const void* v, const void* positions, int tokens,
                              QsaSsdHotMap map, QsaSsdRecordLayout layout, unsigned char* hot_base,

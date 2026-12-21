@@ -2322,36 +2322,9 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                         *qsa_stream, lane, full_attention_index,
                         static_cast<std::uint32_t>(first_host));
                     if (stage_stale) {
-                        ssd->load_history(lane, ssd_layer_index,
-                                          static_cast<std::uint32_t>(first_host));
-                        const std::uint32_t used_pages =
-                            (static_cast<std::uint32_t>(first_host) + kPagedKVPageSize - 1U) /
-                            static_cast<std::uint32_t>(kPagedKVPageSize);
-                        if (used_pages != 0) {
-                            const PagedKVLayerView& staged = ssd->staging_view(lane);
-                            const Tensor* src_planes[4] = {&staged.k_pages, &staged.v_pages,
-                                                           &staged.k_scale_pages,
-                                                           &staged.v_scale_pages};
-                            const Tensor* dst_planes[4] = {&qsa_stream->staging.k_pages,
-                                                           &qsa_stream->staging.v_pages,
-                                                           &qsa_stream->staging.k_scale_pages,
-                                                           &qsa_stream->staging.v_scale_pages};
-                            for (std::size_t i = 0; i < 4; ++i) {
-                                if (src_planes[i]->data == nullptr ||
-                                    dst_planes[i]->data == nullptr) {
-                                    continue;
-                                }
-                                const std::size_t page_bytes =
-                                    static_cast<std::size_t>(dst_planes[i]->nb[3]);
-                                CUDA_CHECK(cudaMemcpyAsync(
-                                    dst_planes[i]->data, src_planes[i]->data,
-                                    static_cast<std::size_t>(used_pages) * page_bytes,
-                                    cudaMemcpyHostToDevice, stream));
-                            }
-                            // Each pinned staging buffer may be overwritten as soon as its own
-                            // copy retires; the next load waits only for the buffer it selects.
-                            ssd->staging_copy_issued(lane, stream);
-                        }
+                        ssd->gather_history(lane, ssd_layer_index,
+                                            static_cast<std::uint32_t>(first_host),
+                                            qsa_stream->staging, stream);
                     }
                     ops::kv_cache_append(k_span, v_span, call_positions, qsa_stream->staging,
                                          stream);

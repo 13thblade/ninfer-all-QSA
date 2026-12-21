@@ -124,7 +124,7 @@ public:
     };
 
     // Host bytes the tier pins: hot pools, maps, staging, mailboxes and wide-append bookkeeping.
-    // Throws on unsupported geometry/storage. `staging_bytes` receives both per-lane buffers.
+    // Throws on unsupported geometry/storage. `staging_bytes` receives the two bounded read slots.
     [[nodiscard]] static std::uint64_t pinned_bytes(const Config& config,
                                                     std::uint64_t* staging_bytes = nullptr);
 
@@ -133,20 +133,11 @@ public:
     QsaSsdTier(const QsaSsdTier&)            = delete;
     QsaSsdTier& operator=(const QsaSsdTier&) = delete;
 
-    // Active pinned prefill staging view of `lane`: one full layer history, 64-token pages and
-    // identity table. Its planes hold the layer named by the last load_history call. Two buffers
-    // per lane alternate so the next load does not wait for this buffer's H2D copy.
-    [[nodiscard]] const PagedKVLayerView& staging_view(std::uint32_t lane) const;
-
-    // Fill the lane's pinned staging with blocks [0, ceil(first_position / 4)) of (lane, layer),
-    // reading each block from the hot pool when resident, else from the SSD file. Batched and
-    // coalesced on the SSD side; waits only for the selected buffer's previous H2D copy.
-    void load_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position);
-
-    // Record that the host-to-device copy out of the lane's active pinned staging has been queued
-    // on `stream`. A load waits only when it selects that buffer again, two layers later; the other
-    // buffer can be filled while this copy and the current layer's GPU computation are in flight.
-    void staging_copy_issued(std::uint32_t lane, cudaStream_t stream);
+    // Gather blocks [0, ceil(first_position / 4)) of (lane, layer) directly into the caller's
+    // paged device staging. Hot-resident and newly read SSD records use the same GPU gather;
+    // bounded pinned read slots and hot slots stay pinned until the gather retires on `stream`.
+    void gather_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position,
+                        const PagedKVLayerView& destination, cudaStream_t stream);
 
     // Wait pending work for (lane, layer), truncate its file and reset its hot map. The caller
     // must have synchronized the stream that may have written the layer's hot slots.

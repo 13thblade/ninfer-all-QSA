@@ -9,6 +9,7 @@
 #include "ops/qsa_ssd_kv/ssd_kv_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -563,28 +564,6 @@ void push_free_locked(Layer& L, int slot) {
     store_release(&m.control[kQsaSsdFreeCount], fc + 1);
 }
 
-void scatter_record(const QsaSsdRecordLayout& layout, const PagedKVLayerView& staging,
-                    const unsigned char* source, std::uint32_t b) {
-    constexpr std::uint32_t kBlocksPerPage = kPagedKVPageSize / kQsaSsdBlockTokens;
-    const std::uint32_t page   = b / kBlocksPerPage;
-    const std::uint32_t within = (b % kBlocksPerPage) * kQsaSsdBlockTokens;
-    const Tensor* planes[4]    = {&staging.k_pages, &staging.v_pages, &staging.k_scale_pages,
-                                  &staging.v_scale_pages};
-    for (std::uint32_t a = 0; a < layout.plane_count; ++a) {
-        if (planes[a]->data == nullptr) { continue; }
-        const std::uint32_t row_bytes = layout.row_bytes[a];
-        auto* dst_plane = static_cast<unsigned char*>(planes[a]->data);
-        for (std::uint32_t h = 0; h < layout.heads; ++h) {
-            const std::size_t src_off =
-                layout.plane_offset[a] + static_cast<std::size_t>(h) * 4 * row_bytes;
-            const std::size_t dst_off =
-                (static_cast<std::size_t>(page) * layout.heads + h) * kPagedKVPageSize * row_bytes +
-                static_cast<std::size_t>(within) * row_bytes;
-            std::memcpy(dst_plane + dst_off, source + src_off, 4 * row_bytes);
-        }
-    }
-}
-
 } // namespace
 
 struct QsaSsdTier::Impl {
@@ -598,7 +577,6 @@ struct QsaSsdTier::Impl {
     bool direct_io                = true;
     std::vector<std::unique_ptr<Layer>> layers;
     std::vector<std::unique_ptr<PinnedHostBuffer>> buffers;
-    std::vector<PagedKVLayerView> staging_views;
     std::unique_ptr<PinnedHostBuffer> request_buffer;
     std::unique_ptr<FileReadQueue> prefill_queue;
     std::vector<std::unique_ptr<FileReadQueue>> reader_queues;
@@ -609,15 +587,18 @@ struct QsaSsdTier::Impl {
     std::atomic<bool> stop{false};
     Stats stats;
     std::mutex stats_mutex;
-    // Prefill: one H2D handoff event per host staging buffer, A/B selection per lane, and reusable
-    // snapshot / read buffers for load_history.
-    std::vector<cudaEvent_t> staging_events;
-    std::vector<std::uint8_t> staging_pending;
-    std::vector<std::uint8_t> staging_active;
-    std::vector<std::uint8_t> staging_next;
-    std::mutex staging_mutex;
-    AlignedBuffer prefill_buffer;
-    std::vector<int> prefill_slots;
+    // Prefill: two bounded pinned read slots feed the GPU gather directly. A slot and its hot
+    // layer stay pinned until the gather event retires.
+    struct GatherSlot {
+        std::unique_ptr<PinnedHostBuffer> read_buffer;
+        PinnedHostBuffer* sources_buf = nullptr;
+        const unsigned char** sources = nullptr;
+        cudaEvent_t event = nullptr;
+        Layer* layer = nullptr;
+        bool pending = false;
+    };
+    std::array<std::unique_ptr<GatherSlot>, 2> gather_slots;
+    std::size_t gather_next = 0;
     // Writer: coalesced flush batches and deferred metadata commits (when a layer's append kernel
     // is still running when the write completes).
     AlignedBuffer write_buffer;
@@ -654,16 +635,14 @@ struct QsaSsdTier::Impl {
         }
         reader_queues.clear();
         prefill_queue.reset();
-        for (auto& ev : staging_events) {
-            if (ev != nullptr) {
-                (void)cudaEventDestroy(ev);
-                ev = nullptr;
+        for (auto& slot : gather_slots) {
+            if (!slot) { continue; }
+            if (slot->pending) { release_gather(*slot); }
+            if (slot->event != nullptr) {
+                (void)cudaEventDestroy(slot->event);
+                slot->event = nullptr;
             }
         }
-        staging_events.clear();
-        staging_pending.clear();
-        staging_active.clear();
-        staging_next.clear();
         for (auto& layer : layers) {
             if (!layer) { continue; }
             if (layer->kernel_event != nullptr) {
@@ -699,28 +678,23 @@ struct QsaSsdTier::Impl {
         L.kernel_busy.store(false, std::memory_order_release);
     }
 
-    void wait_staging_copy(std::size_t index) {
-        std::lock_guard<std::mutex> lock(staging_mutex);
-        if (index < staging_pending.size() && staging_pending[index] != 0) {
-            CUDA_CHECK(cudaEventSynchronize(staging_events[index]));
-            staging_pending[index] = 0;
+    void release_gather(GatherSlot& slot) {
+        if (!slot.pending) { return; }
+        CUDA_CHECK(cudaEventSynchronize(slot.event));
+        Layer& L = *slot.layer;
+        {
+            std::lock_guard<std::mutex> lock(L.mutex);
+            L.host_io_busy = false;
+            L.cv.notify_all();
         }
+        slot.layer = nullptr;
+        slot.pending = false;
     }
 
-    std::size_t acquire_staging(std::uint32_t lane) {
-        std::lock_guard<std::mutex> lock(staging_mutex);
-        const std::uint8_t buffer = staging_next[lane];
-        staging_next[lane] ^= 1u;
-        staging_active[lane] = buffer;
-        return static_cast<std::size_t>(lane) * 2 + buffer;
-    }
-
-    void note_staging_copy(std::uint32_t lane, cudaStream_t stream) {
-        std::lock_guard<std::mutex> lock(staging_mutex);
-        if (lane >= staging_active.size()) { return; }
-        const std::size_t index = static_cast<std::size_t>(lane) * 2 + staging_active[lane];
-        CUDA_CHECK(cudaEventRecord(staging_events[index], stream));
-        staging_pending[index] = 1;
+    void wait_gather_for_layer(Layer& L) {
+        for (auto& slot : gather_slots) {
+            if (slot && slot->pending && slot->layer == &L) { release_gather(*slot); }
+        }
     }
 
     // Frees one clean slot and returns it, or -1. Dirty slots are left for the writer: they are
@@ -1255,14 +1229,15 @@ struct QsaSsdTier::Impl {
     // Prefill history loader: coalesced batched O_DIRECT reads into an aligned buffer, then
     // scatter into the pinned staging layer.
     // ------------------------------------------------------------------------------------
-    void load_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position) {
+    void gather_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position,
+                        const PagedKVLayerView& destination, cudaStream_t stream) {
         Layer& L = layer_at(lane, layer);
-        const std::size_t staging_index = acquire_staging(lane);
-        const PagedKVLayerView& staging = staging_views[staging_index];
+        GatherSlot& slot = *gather_slots[gather_next];
+        gather_next ^= 1u;
+        release_gather(slot);
         const std::uint64_t record_bytes = L.layout.record_bytes;
         const std::uint32_t used_blocks =
             (first_position + kQsaSsdBlockTokens - 1) / kQsaSsdBlockTokens;
-        wait_staging_copy(staging_index);
         const std::uint32_t limit = std::min(used_blocks, blocks);
         int frontier = -1;
         std::unique_lock<std::mutex> lock(L.mutex);
@@ -1277,7 +1252,9 @@ struct QsaSsdTier::Impl {
         struct HostIoGuard {
             Layer& layer;
             std::unique_lock<std::mutex>& lock;
+            bool active = true;
             ~HostIoGuard() {
+                if (!active) { return; }
                 if (!lock.owns_lock()) { lock.lock(); }
                 layer.host_io_busy = false;
                 lock.unlock();
@@ -1286,33 +1263,28 @@ struct QsaSsdTier::Impl {
         } host_io_guard{L, lock};
         {
             frontier = load_acquire(&L.map.control[kQsaSsdFrontierBlock]);
-            prefill_slots.resize(limit);
             for (std::uint32_t b = 0; b < limit; ++b) {
-                prefill_slots[b] = load_acquire(&L.map.table[b]);
-                if (prefill_slots[b] >= 0) {
-                    store_release_u(&L.map.slot_visited[prefill_slots[b]], 1u);
+                const int hot_slot = load_acquire(&L.map.table[b]);
+                if (hot_slot >= 0) {
+                    store_release_u(&L.map.slot_visited[hot_slot], 1u);
+                    slot.sources[b] = L.hot_base + static_cast<std::uint64_t>(hot_slot) * record_bytes;
+                } else {
+                    slot.sources[b] = nullptr;
                 }
             }
         }
         lock.unlock();
-        // Validate missing blocks before touching staging. The layer pin keeps every snapshotted
-        // hot slot resident until all host reads and the staging scatter have completed.
+        // The layer pin keeps every snapshotted hot slot resident until the GPU gather retires.
         for (std::uint32_t b = 0; b < limit; ++b) {
-            if (prefill_slots[b] < 0 && static_cast<int>(b) >= frontier) {
+            if (slot.sources[b] == nullptr && static_cast<int>(b) >= frontier) {
                 throw std::runtime_error("QSA SSD prefill history block " + std::to_string(b) +
                                          " is neither in the hot pool nor written to its file");
             }
         }
         int hits = 0;
         int reads = 0;
-        // Resident blocks scatter straight from the pinned hot pool (no I/O).
         for (std::uint32_t b = 0; b < limit; ++b) {
-            const int slot = prefill_slots[b];
-            if (slot < 0) { continue; }
-            ++hits;
-            const unsigned char* source =
-                L.hot_base + static_cast<std::uint64_t>(slot) * record_bytes;
-            scatter_record(L.layout, staging, source, b);
+            if (slot.sources[b] != nullptr) { ++hits; }
         }
         // Missing blocks: coalesce consecutive runs up to kPrefillMaxRunBytes, fill the aligned
         // read buffer, and submit one io_uring batch per buffer fill.
@@ -1338,7 +1310,7 @@ struct QsaSsdTier::Impl {
             } else {
                 for (std::size_t g = 0; g < group.size(); ++g) {
                     const PendingRun& run = group[g];
-                    if (!pread_all(L.fd, prefill_buffer.data + run.buffer_off,
+                    if (!pread_all(L.fd, static_cast<unsigned char*>(slot.read_buffer->data()) + run.buffer_off,
                                    static_cast<std::size_t>(run.count) * record_bytes,
                                    static_cast<std::uint64_t>(run.first_block) * record_bytes)) {
                         ok = false;
@@ -1354,10 +1326,8 @@ struct QsaSsdTier::Impl {
             for (const PendingRun& run : group) {
                 for (std::uint32_t j = 0; j < run.count; ++j) {
                     const std::uint32_t b = run.first_block + j;
-                    const unsigned char* source =
-                        prefill_buffer.data + run.buffer_off +
-                        static_cast<std::size_t>(j) * record_bytes;
-                    scatter_record(L.layout, staging, source, b);
+                    slot.sources[b] = static_cast<const unsigned char*>(slot.read_buffer->data()) +
+                                      run.buffer_off + static_cast<std::size_t>(j) * record_bytes;
                 }
             }
             group.clear();
@@ -1365,19 +1335,19 @@ struct QsaSsdTier::Impl {
             cursor = 0;
         };
         for (std::uint32_t b = 0; b < limit;) {
-            if (prefill_slots[b] >= 0) {
+            if (slot.sources[b] != nullptr) {
                 ++b;
                 continue;
             }
             std::uint32_t run_end = b + 1;
-            while (run_end < limit && prefill_slots[run_end] < 0 &&
+            while (run_end < limit && slot.sources[run_end] == nullptr &&
                    static_cast<std::size_t>(run_end - b) < max_run_blocks) {
                 ++run_end;
             }
             const std::uint32_t run_count = run_end - b;
             const std::size_t run_bytes =
                 static_cast<std::size_t>(run_count) * static_cast<std::size_t>(record_bytes);
-            if (cursor + run_bytes > prefill_buffer.bytes || group.size() >= kPrefillMaxReads) {
+            if (cursor + run_bytes > kPrefillBufferBytes || group.size() >= kPrefillMaxReads) {
                 flush_group();
             }
             const std::size_t buffer_off = cursor;
@@ -1385,7 +1355,7 @@ struct QsaSsdTier::Impl {
                 reads_group.push_back(QueuedFileRead{
                     static_cast<std::size_t>(L.file_index),
                     static_cast<std::uint64_t>(b) * record_bytes,
-                    std::span<std::uint8_t>(prefill_buffer.data + buffer_off,
+                    std::span<std::uint8_t>(static_cast<std::uint8_t*>(slot.read_buffer->data()) + buffer_off,
                                             static_cast<std::size_t>(run_bytes))});
             }
             group.push_back(PendingRun{b, run_count, buffer_off});
@@ -1394,6 +1364,13 @@ struct QsaSsdTier::Impl {
             b = run_end;
         }
         flush_group();
+        qsa_ssd_detail::launch_gather_bf16(slot.sources, static_cast<int>(limit), L.layout,
+                                           destination.k_pages.data, destination.v_pages.data,
+                                           stream);
+        CUDA_CHECK(cudaEventRecord(slot.event, stream));
+        slot.layer = &L;
+        slot.pending = true;
+        host_io_guard.active = false;
         if (ssd_debug()) {
             std::fprintf(stderr,
                          "[ssd] load_history lane %u layer %u first %u used %u frontier %d hits %d reads %d\n",
@@ -1421,6 +1398,7 @@ struct QsaSsdTier::Impl {
             const Tensor kb = k.slice(2, offset, batch);
             const Tensor vb = v.slice(2, offset, batch);
             const Tensor pb = positions.slice(0, offset, batch);
+            wait_gather_for_layer(L);
             {
                 std::unique_lock<std::mutex> lock(L.mutex);
                 wait_kernel(L);
@@ -1481,10 +1459,8 @@ std::uint64_t QsaSsdTier::pinned_bytes(const Config& config, std::uint64_t* stag
     const std::uint64_t map_bytes =
         regions * qsa_ssd_hot_map_bytes(static_cast<std::int32_t>(blocks),
                                         static_cast<std::int32_t>(slots), kFlushCapacity);
-    const std::uint64_t staging_layer_bytes =
-        static_cast<std::uint64_t>(256) * kPagedKVPageSize * config.heads * config.pages *
-        dtype_size(DType::BF16) * 2;
-    const std::uint64_t staging = 2 * static_cast<std::uint64_t>(config.lanes) * staging_layer_bytes;
+    const std::uint64_t staging =
+        2 * (kPrefillBufferBytes + blocks * sizeof(const unsigned char*));
     const std::uint64_t ids_capacity =
         static_cast<std::uint64_t>(config.block_budget) * config.max_tokens + config.max_tokens;
     if (ids_capacity == 0 || ids_capacity > (1ULL << 16)) {
@@ -1565,7 +1541,6 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
 #endif
 
     im.scratch.resize(im.layout.record_bytes);
-    im.prefill_buffer.allocate(kPrefillBufferBytes);
     im.write_buffer.allocate(kWriteBufferBytes);
     im.paths.reserve(static_cast<std::size_t>(config.lanes) * im.layers_per_lane);
     im.layers.reserve(static_cast<std::size_t>(config.lanes) * im.layers_per_lane);
@@ -1660,39 +1635,14 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
         im.reader_queues.push_back(std::move(queue));
     }
 
-    // Two per-lane pinned prefill buffers (one full layer history each). Alternating them lets
-    // one buffer's H2D overlap the other buffer's SSD read and scatter.
-    const std::uint64_t staging_layer_bytes =
-        static_cast<std::uint64_t>(256) * kPagedKVPageSize * config.heads * config.pages *
-        dtype_size(DType::BF16) * 2;
-    for (std::uint32_t lane = 0; lane < config.lanes; ++lane) {
-        im.staging_active.push_back(0);
-        im.staging_next.push_back(0);
-        for (int buffer = 0; buffer < 2; ++buffer) {
-            im.buffers.push_back(std::make_unique<PinnedHostBuffer>(staging_layer_bytes));
-            PagedKVLayerView view{};
-            unsigned char* base = static_cast<unsigned char*>(im.buffers.back()->data());
-            std::uint64_t cursor = 0;
-            const std::uint64_t plane_bytes =
-                static_cast<std::uint64_t>(256) * kPagedKVPageSize * config.heads * config.pages *
-                dtype_size(DType::BF16);
-            view.k_pages = Tensor(base + cursor, DType::BF16,
-                                  {256, kPagedKVPageSize, static_cast<std::int32_t>(config.heads),
-                                   static_cast<std::int32_t>(config.pages)});
-            cursor += plane_bytes;
-            view.v_pages = Tensor(base + cursor, DType::BF16,
-                                  {256, kPagedKVPageSize, static_cast<std::int32_t>(config.heads),
-                                   static_cast<std::int32_t>(config.pages)});
-            view.block_table  = config.identity;
-            view.head_dim     = 256;
-            view.num_kv_heads = static_cast<std::int32_t>(config.heads);
-            view.storage      = config.pool_template.storage;
-            im.staging_views.push_back(view);
-            cudaEvent_t event = nullptr;
-            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-            im.staging_events.push_back(event);
-            im.staging_pending.push_back(0);
-        }
+    // Two bounded read slots feed GPU gathers directly into the caller's device staging layer.
+    for (auto& slot : im.gather_slots) {
+        slot = std::make_unique<QsaSsdTier::Impl::GatherSlot>();
+        slot->read_buffer = std::make_unique<PinnedHostBuffer>(kPrefillBufferBytes);
+        im.buffers.push_back(std::make_unique<PinnedHostBuffer>(im.blocks * sizeof(void*)));
+        slot->sources_buf = im.buffers.back().get();
+        slot->sources = static_cast<const unsigned char**>(slot->sources_buf->data());
+        CUDA_CHECK(cudaEventCreateWithFlags(&slot->event, cudaEventDisableTiming));
     }
 
     const std::size_t request_bytes =
@@ -1718,19 +1668,10 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
 
 QsaSsdTier::~QsaSsdTier() = default;
 
-const PagedKVLayerView& QsaSsdTier::staging_view(std::uint32_t lane) const {
-    if (lane >= impl_->config.lanes) { throw std::out_of_range("QSA SSD staging lane"); }
-    return impl_->staging_views[static_cast<std::size_t>(lane) * 2 +
-                                impl_->staging_active[lane]];
-}
-
-void QsaSsdTier::staging_copy_issued(std::uint32_t lane, cudaStream_t stream) {
-    impl_->note_staging_copy(lane, stream);
-}
-
-void QsaSsdTier::load_history(std::uint32_t lane, std::uint32_t layer,
-                              std::uint32_t first_position) {
-    impl_->load_history(lane, layer, first_position);
+void QsaSsdTier::gather_history(std::uint32_t lane, std::uint32_t layer,
+                                std::uint32_t first_position,
+                                const PagedKVLayerView& destination, cudaStream_t stream) {
+    impl_->gather_history(lane, layer, first_position, destination, stream);
 }
 
 void QsaSsdTier::wait_prefetch(std::uint32_t lane, std::uint32_t layer) {
@@ -1895,6 +1836,7 @@ void QsaSsdTier::reset_layer(std::uint32_t lane, std::uint32_t layer) {
     Impl& im = *impl_;
     Layer& L = im.layer_at(lane, layer);
     wait_prefetch(lane, layer);
+    im.wait_gather_for_layer(L);
     std::unique_lock<std::mutex> lock(L.mutex);
     im.wait_kernel(L);
     L.resetting = true;
