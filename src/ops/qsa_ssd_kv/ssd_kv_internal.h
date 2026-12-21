@@ -9,6 +9,8 @@
 namespace ninfer::ops::qsa_ssd_detail {
 
 inline constexpr int kRequestSlots = 32;
+inline constexpr int kAppendBatchTokens = 1024;
+inline constexpr int kAppendNarrowTokens = 16;
 
 // One mailbox slot: the host fills lane/layer/tokens/stride and launches the collect kernel; the
 // kernel writes count/first/error/ids then publishes state=2 with a system fence; the worker
@@ -35,5 +37,11 @@ void launch_collect(const void* selected, const void* counts, const void* first_
 void launch_append_bf16(const void* k, const void* v, const void* positions, int tokens,
                         QsaSsdHotMap map, QsaSsdRecordLayout layout, unsigned char* hot_base,
                         const std::int32_t* reserved, int reserved_count, cudaStream_t stream);
+
+// Wide route: token_slots has kAppendBatchTokens entries followed by one reserved-used word.
+void launch_append_bf16_wide(const void* k, const void* v, const void* positions, int tokens,
+                             QsaSsdHotMap map, QsaSsdRecordLayout layout, unsigned char* hot_base,
+                             const std::int32_t* reserved, int reserved_count,
+                             std::int32_t* token_slots, cudaStream_t stream);
 
 } // namespace ninfer::ops::qsa_ssd_detail

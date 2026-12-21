@@ -47,6 +47,7 @@
 namespace ninfer::ops {
 namespace {
 
+using qsa_ssd_detail::kAppendBatchTokens;
 using qsa_ssd_detail::kRequestHeaderBytes;
 using qsa_ssd_detail::kRequestSlots;
 using qsa_ssd_detail::RequestSlot;
@@ -61,8 +62,7 @@ constexpr std::size_t kWriteBufferBytes     = 32u << 20; // coalesced flush writ
 constexpr std::size_t kWriteRingDepth       = 64;
 constexpr std::size_t kIoAlignment          = 4096;
 constexpr std::uint32_t kSlotClaimed        = 4u; // request mailbox state claimed by a reader
-constexpr int kAppendBatchTokens            = 1024;
-constexpr int kReservedSlots                = kAppendBatchTokens / 4 + 1;
+constexpr int kReservedSlots = qsa_ssd_detail::kAppendBatchTokens / 4 + 1;
 constexpr int kEvictGuardBlocks             = 8;  // last blocks (speculative drafts) stay resident
 constexpr std::uint32_t kMinHostPositions   = 128;
 constexpr std::uint32_t kNoRefRound         = 0xFFFFFFFFu;
@@ -463,6 +463,8 @@ struct Layer {
     QsaSsdHotMap map;
     PinnedHostBuffer* reserve_buf = nullptr;
     std::int32_t* reserved        = nullptr;
+    PinnedHostBuffer* append_state_buf = nullptr;
+    std::int32_t* token_slots          = nullptr;
     int fd          = -1;
     int file_index  = 0;
     std::string path;
@@ -1260,11 +1262,14 @@ struct QsaSsdTier::Impl {
         L.host_io_busy = true;
         struct HostIoGuard {
             Layer& layer;
+            std::unique_lock<std::mutex>& lock;
             ~HostIoGuard() {
+                if (!lock.owns_lock()) { lock.lock(); }
                 layer.host_io_busy = false;
+                lock.unlock();
                 layer.cv.notify_all();
             }
-        } host_io_guard{L};
+        } host_io_guard{L, lock};
         {
             frontier = load_acquire(&L.map.control[kQsaSsdFrontierBlock]);
             prefill_slots.resize(limit);
@@ -1421,9 +1426,15 @@ struct QsaSsdTier::Impl {
                 L.kernel_map_only = map_only;
                 L.kernel_busy.store(true, std::memory_order_release);
                 try {
-                    qsa_ssd_detail::launch_append_bf16(kb.data, vb.data, pb.data, batch, L.map,
-                                                       L.layout, L.hot_base, L.reserved, needed,
-                                                       stream);
+                    if (batch <= qsa_ssd_detail::kAppendNarrowTokens) {
+                        qsa_ssd_detail::launch_append_bf16(kb.data, vb.data, pb.data, batch, L.map,
+                                                           L.layout, L.hot_base, L.reserved, needed,
+                                                           stream);
+                    } else {
+                        qsa_ssd_detail::launch_append_bf16_wide(
+                            kb.data, vb.data, pb.data, batch, L.map, L.layout, L.hot_base,
+                            L.reserved, needed, L.token_slots, stream);
+                    }
                     CUDA_CHECK(cudaEventRecord(L.kernel_event, stream));
                 } catch (...) {
                     L.kernel_busy.store(false, std::memory_order_release);
@@ -1470,8 +1481,10 @@ std::uint64_t QsaSsdTier::pinned_bytes(const Config& config, std::uint64_t* stag
     const std::uint64_t request_bytes =
         static_cast<std::uint64_t>(kRequestSlots) *
         (kRequestHeaderBytes + ids_capacity * sizeof(std::int32_t));
+    const std::uint64_t append_state_bytes =
+        regions * (kAppendBatchTokens + 1) * sizeof(std::int32_t);
     if (staging_bytes != nullptr) { *staging_bytes = staging; }
-    return hot_bytes + map_bytes + staging + request_bytes + (1ULL << 20);
+    return hot_bytes + map_bytes + staging + request_bytes + append_state_bytes + (1ULL << 20);
 }
 
 QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
@@ -1577,6 +1590,11 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
             L->reserve_buf = im.buffers.back().get();
             L->reserved = static_cast<std::int32_t*>(L->reserve_buf->data());
             std::memset(L->reserved, 0, kReservedSlots * sizeof(std::int32_t));
+            im.buffers.push_back(std::make_unique<PinnedHostBuffer>(
+                (kAppendBatchTokens + 1) * sizeof(std::int32_t)));
+            L->append_state_buf = im.buffers.back().get();
+            L->token_slots = static_cast<std::int32_t*>(L->append_state_buf->data());
+            std::memset(L->token_slots, 0, (kAppendBatchTokens + 1) * sizeof(std::int32_t));
             CUDA_CHECK(cudaEventCreateWithFlags(&L->kernel_event, cudaEventDisableTiming));
             L->file_index = static_cast<int>(im.paths.size());
             L->path = (std::filesystem::path(config.directory) /

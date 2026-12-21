@@ -34,31 +34,43 @@ __device__ __forceinline__ void store_u(std::uint32_t* p, std::uint32_t v) {
 __global__ void collect_kernel(const int* __restrict__ selected, const int* __restrict__ counts,
                                const int* __restrict__ first_word, int tokens, int stride,
                                RequestSlot* slot, int ids_capacity) {
-    if (threadIdx.x != 0) { return; }
-    const int first = *first_word;
-    const int low   = first >> 2;
-    const int high  = (first + tokens - 1) >> 2;
-    int n           = 0;
-    int error       = 0;
+    __shared__ unsigned int next;
+    __shared__ int first;
+    __shared__ int error;
+    if (threadIdx.x == 0) {
+        next = 0;
+        first = *first_word;
+        error = 0;
+    }
+    __syncthreads();
+    const int low  = first >> 2;
+    const int high = (first + tokens - 1) >> 2;
     for (int q = 0; q < tokens; ++q) {
         const int count = counts[q];
         const int* list = selected + static_cast<long long>(q) * stride;
-        for (int i = 0; i < count; ++i) {
+        for (int i = threadIdx.x; i < count; i += blockDim.x) {
             const int b = list[i];
             if (b < low || b > high) {
-                if (n < ids_capacity) {
-                    slot->ids[n++] = b;
+                const unsigned int at = atomicAdd(&next, 1u);
+                if (at < static_cast<unsigned int>(ids_capacity)) {
+                    slot->ids[at] = b;
                 } else {
-                    error = 1;
+                    atomicOr(&error, 1);
                 }
             }
         }
     }
-    slot->count = static_cast<std::uint32_t>(n);
-    slot->first = first;
-    slot->error = error;
     __threadfence_system();
-    *reinterpret_cast<volatile std::uint32_t*>(&slot->state) = 2u;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        slot->count = next < static_cast<unsigned int>(ids_capacity)
+                          ? next
+                          : static_cast<unsigned int>(ids_capacity);
+        slot->first = first;
+        slot->error = error;
+        __threadfence_system();
+        *reinterpret_cast<volatile std::uint32_t*>(&slot->state) = 2u;
+    }
 }
 
 // One CTA appends the BF16 rows of `tokens` consecutive positions into the hot pool. Thread 0
@@ -214,7 +226,7 @@ __global__ void __launch_bounds__(128)
 
 void launch_collect(const void* selected, const void* counts, const void* first_word, int tokens,
                     int stride, RequestSlot* slot, int ids_capacity, cudaStream_t stream) {
-    collect_kernel<<<1, 32, 0, stream>>>(static_cast<const int*>(selected),
+    collect_kernel<<<1, 256, 0, stream>>>(static_cast<const int*>(selected),
                                          static_cast<const int*>(counts),
                                          static_cast<const int*>(first_word), tokens, stride, slot,
                                          ids_capacity);

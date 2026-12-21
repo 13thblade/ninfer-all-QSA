@@ -123,7 +123,8 @@ public:
         std::uint64_t prefetch_wait_ns  = 0; // exposed wait on the execution thread
     };
 
-    // Host bytes the tier pins: hot pools, maps, staging and mailboxes. Throws on unsupported
+    // Host bytes the tier pins: hot pools, maps, staging, mailboxes and wide-append bookkeeping.
+    // Throws on unsupported
     // geometry/storage. `staging_bytes` receives the per-lane pinned staging term.
     [[nodiscard]] static std::uint64_t pinned_bytes(const Config& config,
                                                     std::uint64_t* staging_bytes = nullptr);

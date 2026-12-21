@@ -13,6 +13,7 @@ set(ninfer_op_tests
   qsa_indexer
   sparse_attention
   kv_stream
+  qsa_ssd_kv
   moe_route
   moe_experts
   moe_experts_gguf
