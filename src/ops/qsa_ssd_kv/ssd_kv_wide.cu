@@ -24,59 +24,23 @@ __device__ __forceinline__ void store_u(std::uint32_t* p, std::uint32_t v) {
     *reinterpret_cast<volatile std::uint32_t*>(p) = v;
 }
 
+#include "ssd_kv_append_device.cuh"
+
 __global__ void append_map_kernel(const int* __restrict__ positions, int tokens, QsaSsdHotMap map,
                                   const int* __restrict__ reserved, int reserved_count,
                                   int* token_slots, int* reserved_used) {
     if (threadIdx.x != 0) { return; }
     int next_reserved = 0;
-    for (int i = 0; i < tokens; ++i) {
-        const int pos = positions[i];
-        const int b = pos >> 2;
-        const std::uint32_t off = static_cast<std::uint32_t>(pos & 3);
-        int slot = load_i(&map.table[b]);
-        if (slot < 0) {
-            if (off != 0) {
-                printf("[append] error4 block %d off %u pos %d\n", b, off, pos);
-                store_i(&map.control[kQsaSsdError], 4);
-                token_slots[i] = -1;
-                continue;
-            }
-            if (next_reserved >= reserved_count) {
-                printf("[append] error1 block %d pos %d reserved %d\n", b, pos, reserved_count);
-                store_i(&map.control[kQsaSsdError], 1);
-                token_slots[i] = -1;
-                continue;
-            }
-            slot = reserved[next_reserved++];
-            store_i(&map.slot_block[slot], b);
-            store_u(&map.slot_dirty[slot], 1u);
-            store_u(&map.slot_complete[slot], 0u);
-            store_u(&map.slot_high[slot], 0u);
-            store_u(&map.slot_busy[slot], 1u);
-            store_u(&map.slot_gen[slot], load_u(&map.slot_gen[slot]) + 1u);
-            store_i(&map.table[b], slot);
-            store_u(&map.slot_visited[slot], 0u);
-            store_i(&map.slot_prev[slot], -1);
-            const int sieve_head = load_i(&map.control[kQsaSsdSieveHead]);
-            store_i(&map.slot_next[slot], sieve_head);
-            if (sieve_head >= 0) {
-                store_i(&map.slot_prev[sieve_head], slot);
-            } else {
-                store_i(&map.control[kQsaSsdSieveTail], slot);
-            }
-            store_i(&map.control[kQsaSsdSieveHead], slot);
-            const int frontier = load_i(&map.control[kQsaSsdFrontierBlock]);
-            if (b > frontier) { store_i(&map.control[kQsaSsdFrontierBlock], b); }
-        } else {
-            store_u(&map.slot_dirty[slot], 1u);
-            store_u(&map.slot_busy[slot], 1u);
-            store_u(&map.slot_gen[slot], load_u(&map.slot_gen[slot]) + 1u);
-            store_u(&map.slot_visited[slot], 1u);
-            if (off > load_u(&map.slot_high[slot])) {
-                store_u(&map.slot_high[slot], off);
-            }
-        }
-        token_slots[i] = slot;
+    for (int i = 0; i < tokens;) {
+        const int b = positions[i] >> 2;
+        int end = i + 1;
+        while (end < tokens && (positions[end] >> 2) == b) { ++end; }
+        const std::uint32_t first_off = static_cast<std::uint32_t>(positions[i] & 3);
+        const std::uint32_t last_off = static_cast<std::uint32_t>(positions[end - 1] & 3);
+        const int slot = qsa_ssd_append_block(map, b, first_off, last_off, positions[i], reserved,
+                                              reserved_count, next_reserved);
+        for (int j = i; j < end; ++j) { token_slots[j] = slot; }
+        i = end;
     }
     *reinterpret_cast<volatile int*>(reserved_used) = next_reserved;
     __threadfence_system();

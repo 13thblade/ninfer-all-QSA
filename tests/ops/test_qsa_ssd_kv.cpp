@@ -134,19 +134,21 @@ struct Reference {
         const int tokens = static_cast<int>(positions.size());
         int next_reserved = 0;
         std::vector<int> token_slots(tokens);
-        for (int i = 0; i < tokens; ++i) {
-            const int pos = positions[i];
-            const int b = pos >> 2;
-            const std::uint32_t off = static_cast<std::uint32_t>(pos & 3);
+        for (int i = 0; i < tokens;) {
+            const int b = positions[i] >> 2;
+            int end = i + 1;
+            while (end < tokens && (positions[end] >> 2) == b) { ++end; }
+            const std::uint32_t first_off = static_cast<std::uint32_t>(positions[i] & 3);
+            const std::uint32_t last_off = static_cast<std::uint32_t>(positions[end - 1] & 3);
             int slot = table[b];
             if (slot < 0) {
-                require(off == 0, "test unexpectedly appends into a missing partial block");
+                require(first_off == 0, "test unexpectedly appends into a missing partial block");
                 require(next_reserved < static_cast<int>(reserved.size()), "test reserve underflow");
                 slot = reserved[next_reserved++];
                 slot_block[slot] = b;
                 slot_dirty[slot] = 1;
                 slot_complete[slot] = 0;
-                slot_high[slot] = 0;
+                slot_high[slot] = last_off;
                 slot_busy[slot] = 1;
                 ++slot_gen[slot];
                 table[b] = slot;
@@ -166,17 +168,21 @@ struct Reference {
                 slot_busy[slot] = 1;
                 ++slot_gen[slot];
                 slot_visited[slot] = 1;
-                slot_high[slot] = std::max(slot_high[slot], off);
+                slot_high[slot] = std::max(slot_high[slot], last_off);
             }
-            token_slots[i] = slot;
-            const int heads = static_cast<int>(layout.heads);
-            for (int h = 0; h < heads; ++h) {
-                const std::size_t src = static_cast<std::size_t>(h + heads * i) * 256 * 2;
-                const std::size_t dst = static_cast<std::size_t>(slot) * layout.record_bytes +
-                                        static_cast<std::size_t>(h * 4 + off) * 512;
-                std::memcpy(hot.data() + layout.plane_offset[0] + dst, k.data() + src, 512);
-                std::memcpy(hot.data() + layout.plane_offset[1] + dst, v.data() + src, 512);
+            for (int j = i; j < end; ++j) {
+                token_slots[j] = slot;
+                const std::uint32_t off = static_cast<std::uint32_t>(positions[j] & 3);
+                const int heads = static_cast<int>(layout.heads);
+                for (int h = 0; h < heads; ++h) {
+                    const std::size_t src = static_cast<std::size_t>(h + heads * j) * 256 * 2;
+                    const std::size_t dst = static_cast<std::size_t>(slot) * layout.record_bytes +
+                                            static_cast<std::size_t>(h * 4 + off) * 512;
+                    std::memcpy(hot.data() + layout.plane_offset[0] + dst, k.data() + src, 512);
+                    std::memcpy(hot.data() + layout.plane_offset[1] + dst, v.data() + src, 512);
+                }
             }
+            i = end;
         }
         int new_tail = control[kQsaSsdFlushTail];
         const int low = positions.front() >> 2;
