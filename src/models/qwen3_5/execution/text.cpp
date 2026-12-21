@@ -2091,7 +2091,15 @@ void TextContext::qsa_lookahead_prepare(const BlockParameters& target, int targe
     // The selection planes are allocated before the scratch scope opens: they outlive this
     // call until the target layer consumes them three layers later, and every preparing layer
     // of the pass reuses them (a pass's call keeps its parts and widths throughout).
-    QsaLookaheadPending& pending = qsa_lookahead_pending_;
+    int pending_index = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (qsa_lookahead_pending_[i].target_full_index < 0) {
+            pending_index = i;
+            break;
+        }
+    }
+    if (pending_index < 0) { return; }
+    QsaLookaheadPending& pending = qsa_lookahead_pending_[pending_index];
     pending.total = T;
     pending.dense_prefill = dense_prefill;
     if (!dense_prefill && pending.selected.size() != parts.size()) {
@@ -2183,10 +2191,17 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
     // --qsa-lookahead: the selection the previous full-attention layer's end prepared
     // (qsa_lookahead_prepare) is consumed here instead of running the indexer in place. The
     // first full-attention layer has none and keeps the in-place route.
-    const bool prepared = qsa_lookahead_ &&
-                          qsa_lookahead_pending_.target_full_index == full_attention_index &&
-                          qsa_lookahead_pending_.total == T;
-    QsaLookaheadPending* const prepared_state = prepared ? &qsa_lookahead_pending_ : nullptr;
+    int prepared_index = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (qsa_lookahead_pending_[i].target_full_index == full_attention_index &&
+            qsa_lookahead_pending_[i].total == T) {
+            prepared_index = i;
+            break;
+        }
+    }
+    const bool prepared = qsa_lookahead_ && prepared_index >= 0;
+    QsaLookaheadPending* const prepared_state =
+        prepared ? &qsa_lookahead_pending_[prepared_index] : nullptr;
 
     for (std::size_t part_index = 0; part_index < parts.size(); ++part_index) {
         const QsaCallPart& part  = parts[part_index];
@@ -3241,7 +3256,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     // never carries a pending selection over from an earlier one.
     qsa_lookahead_distance_ = qsa_lookahead_layers();
     qsa_lookahead_          = qsa_indexer_ != nullptr && qsa_lookahead_distance_ != 0;
-    qsa_lookahead_pending_ = {};
+    for (QsaLookaheadPending& pending : qsa_lookahead_pending_) { pending = {}; }
     // The adapters' measures start from the residual the stage receives.
     steer(ops::SteerResidualStep::Measure, 0, -1, x);
     // A one-column pass guesses each MoE layer's experts from the residual before the layer.
@@ -3343,7 +3358,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
             }
             if (qsa_lookahead_ && (qsa_lookahead_distance_ != 4 || full)) {
                 // l-4 preserves the previous-full-layer route. l-8 uses the residual from two
-                // full-attention layers earlier and does not prepare at L03/L07.
+                // full-attention layers earlier; L03/L07 still compute their own selection in place.
                 std::uint32_t target_layer = end;
                 if (qsa_lookahead_distance_ == 4) {
                     for (std::uint32_t next = layer + 1; next < end; ++next) {
@@ -3354,9 +3369,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                     }
                 } else if (layer + qsa_lookahead_distance_ < end &&
                            config_.layer_types[layer + qsa_lookahead_distance_] ==
-                               MixerKind::FullAttention &&
-                           (qsa_lookahead_distance_ != 8 ||
-                            (compact >= 2 && compact % 2 == 0))) {
+                               MixerKind::FullAttention) {
                     target_layer = layer + qsa_lookahead_distance_;
                 }
                 if (target_layer < end) {

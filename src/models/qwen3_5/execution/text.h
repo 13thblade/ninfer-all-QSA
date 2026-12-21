@@ -668,7 +668,7 @@ private:
         std::vector<Tensor> selected;
         std::vector<Tensor> counts;
     };
-    QsaLookaheadPending qsa_lookahead_pending_;
+    QsaLookaheadPending qsa_lookahead_pending_[2];
     // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
     bool mtp_draft_hidden_                      = false;
     // The visit run_stage_layers is issuing when it carries low-rank updates.
