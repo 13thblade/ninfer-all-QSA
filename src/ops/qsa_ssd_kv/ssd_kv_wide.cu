@@ -80,54 +80,94 @@ __global__ void __launch_bounds__(256)
     __threadfence_system();
 }
 
-__global__ void append_finalize_kernel(const int* __restrict__ positions, int tokens,
-                                       QsaSsdHotMap map, const int* __restrict__ reserved,
-                                       int reserved_count, const int* __restrict__ reserved_used) {
-    if (threadIdx.x != 0) { return; }
-    const int first = positions[0];
-    const int last = positions[tokens - 1];
-    int new_tail = load_i(&map.control[kQsaSsdFlushTail]);
+__device__ __forceinline__ int finalize_scan(int value, int* warp_sums, int& total) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int x = value;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, offset);
+        if (lane >= offset) { x += y; }
+    }
+    if (lane == 31) { warp_sums[warp] = x; }
+    __syncthreads();
+    if (warp == 0) {
+        int sum = lane < 8 ? warp_sums[lane] : 0;
+#pragma unroll
+        for (int offset = 1; offset < 8; offset <<= 1) {
+            const int y = __shfl_up_sync(0xffu, sum, offset);
+            if (lane >= offset) { sum += y; }
+        }
+        if (lane < 8) { warp_sums[lane] = sum; }
+    }
+    __syncthreads();
+    total = warp_sums[7];
+    const int before = x - value + (warp > 0 ? warp_sums[warp - 1] : 0);
+    __syncthreads();
+    return before;
+}
+
+__global__ void __launch_bounds__(256)
+    append_finalize_kernel(const int* __restrict__ positions, int tokens, QsaSsdHotMap map,
+                           const int* __restrict__ reserved, int reserved_count,
+                           const int* __restrict__ reserved_used) {
+    __shared__ int warp_sums[8];
+    __shared__ int new_tail;
+    __shared__ int overflow;
+    const int low = positions[0] >> 2;
+    const int high = positions[tokens - 1] >> 2;
     const int head = load_i(&map.control[kQsaSsdFlushHead]);
     const int cap = map.flush_capacity;
-    const int low = first >> 2;
-    const int high = last >> 2;
-    for (int b = low; b <= high; ++b) {
-        const int slot = load_i(&map.table[b]);
-        if (slot < 0) { continue; }
-        if (load_u(&map.slot_high[slot]) == 3u) {
-            const std::uint32_t gen = load_u(&map.slot_gen[slot]) + 1u;
-            store_u(&map.slot_gen[slot], gen);
-            if (new_tail - head < cap) {
-                const int at = new_tail % cap;
-                *reinterpret_cast<volatile std::uint32_t*>(&map.flush_entries[at * 3 + 0]) =
+    if (threadIdx.x == 0) {
+        new_tail = load_i(&map.control[kQsaSsdFlushTail]);
+        overflow = 0;
+    }
+    __syncthreads();
+    for (int low_part = low; low_part <= high; low_part += 256) {
+        const int b = low_part + threadIdx.x;
+        const int slot = b <= high ? load_i(&map.table[b]) : -1;
+        const bool flush = slot >= 0 && load_u(&map.slot_high[slot]) == 3u;
+        if (flush) { store_u(&map.slot_gen[slot], load_u(&map.slot_gen[slot]) + 1u); }
+        int total = 0;
+        const int at = finalize_scan(flush ? 1 : 0, warp_sums, total);
+        if (flush) {
+            const int position = new_tail + at;
+            if (position - head < cap) {
+                const int index = position % cap;
+                *reinterpret_cast<volatile std::uint32_t*>(&map.flush_entries[index * 3 + 0]) =
                     static_cast<std::uint32_t>(b);
-                *reinterpret_cast<volatile std::uint32_t*>(&map.flush_entries[at * 3 + 1]) =
+                *reinterpret_cast<volatile std::uint32_t*>(&map.flush_entries[index * 3 + 1]) =
                     static_cast<std::uint32_t>(slot);
-                *reinterpret_cast<volatile std::uint32_t*>(&map.flush_entries[at * 3 + 2]) =
-                    gen;
-                ++new_tail;
+                *reinterpret_cast<volatile std::uint32_t*>(&map.flush_entries[index * 3 + 2]) =
+                    load_u(&map.slot_gen[slot]);
             } else {
-                store_i(&map.control[kQsaSsdError], 2);
+                atomicOr(&overflow, 1);
             }
         }
-    }
-    for (int b = low; b <= high; ++b) {
-        const int slot = load_i(&map.table[b]);
         if (slot >= 0) { store_u(&map.slot_busy[slot], 0u); }
-    }
-    const int used = *reserved_used;
-    if (used < reserved_count) {
-        int fc = load_i(&map.control[kQsaSsdFreeCount]);
-        for (int i = used; i < reserved_count; ++i) {
-            if (fc >= 0 && fc < map.slots) {
-                store_i(&map.free_slots[fc], reserved[i]);
-                ++fc;
-            }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            new_tail = new_tail + total < head + cap ? new_tail + total : head + cap;
         }
-        store_i(&map.control[kQsaSsdFreeCount], fc);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        if (overflow != 0) { store_i(&map.control[kQsaSsdError], 2); }
+        const int used = *reserved_used;
+        if (used < reserved_count) {
+            int fc = load_i(&map.control[kQsaSsdFreeCount]);
+            for (int i = used; i < reserved_count; ++i) {
+                if (fc >= 0 && fc < map.slots) {
+                    store_i(&map.free_slots[fc], reserved[i]);
+                    ++fc;
+                }
+            }
+            store_i(&map.control[kQsaSsdFreeCount], fc);
+        }
     }
     __threadfence_system();
-    store_i(&map.control[kQsaSsdFlushTail], new_tail);
+    __syncthreads();
+    if (threadIdx.x == 0) { store_i(&map.control[kQsaSsdFlushTail], new_tail); }
 }
 
 } // namespace
@@ -148,7 +188,7 @@ void launch_append_bf16_wide(const void* k, const void* v, const void* positions
     append_copy_bf16_kernel<<<blocks, 256, 0, stream>>>(k_bytes, v_bytes, pos, tokens, layout,
                                                         hot_base, token_slots);
     CUDA_CHECK(cudaGetLastError());
-    append_finalize_kernel<<<1, 32, 0, stream>>>(pos, tokens, map, reserved, reserved_count,
+    append_finalize_kernel<<<1, 256, 0, stream>>>(pos, tokens, map, reserved, reserved_count,
                                                  reserved_used);
     CUDA_CHECK(cudaGetLastError());
 }

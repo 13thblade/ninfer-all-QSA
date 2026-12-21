@@ -288,6 +288,14 @@ struct AppendFixture {
         equal(map.slot_prev, reference.slot_prev, "slot_prev");
         equal(map.slot_next, reference.slot_next, "slot_next");
         equal(map.free_slots, reference.free_slots, "free_slots");
+        if (std::memcmp(map.control, reference.control.data(), sizeof(reference.control)) != 0) {
+            for (std::size_t i = 0; i < reference.control.size(); ++i) {
+                if (map.control[i] != reference.control[i]) {
+                    std::cerr << "control[" << i << "] actual=" << map.control[i]
+                              << " expected=" << reference.control[i] << '\n';
+                }
+            }
+        }
         require(std::memcmp(map.control, reference.control.data(), sizeof(reference.control)) == 0,
                 "append control differs from the CPU oracle");
         equal(map.flush_entries, reference.flush_entries, "flush_entries");
@@ -296,22 +304,26 @@ struct AppendFixture {
     }
 };
 
-void check_append(int tokens, bool wide) {
+void check_append(int tokens, bool wide, int first_position = 0) {
     try {
         AppendFixture fixture(tokens + 8);
         std::mt19937 random(static_cast<unsigned int>(tokens * 31 + wide));
         std::vector<int> positions(tokens);
-        std::iota(positions.begin(), positions.end(), 0);
+        std::iota(positions.begin(), positions.end(), first_position);
         const std::size_t bytes = static_cast<std::size_t>(tokens) * 2 * 256 * 2;
         std::vector<unsigned char> k(bytes), v(bytes);
         for (std::size_t i = 0; i < bytes; ++i) {
             k[i] = static_cast<unsigned char>(random());
             v[i] = static_cast<unsigned char>(random());
         }
+        if (first_position % 4 != 0) {
+            const std::vector<int> warm{0, 1, 2, 3};
+            fixture.run(warm, k, v, wide);
+        }
         fixture.run(positions, k, v, wide);
         const int rewrite_tokens = std::min(12, tokens);
         positions.resize(rewrite_tokens);
-        std::iota(positions.begin(), positions.end(), tokens - rewrite_tokens / 2);
+        std::iota(positions.begin(), positions.end(), first_position + tokens - rewrite_tokens / 2);
         for (std::size_t i = 0; i < bytes; ++i) {
             k[i] = static_cast<unsigned char>(random());
             v[i] = static_cast<unsigned char>(random());
@@ -426,6 +438,7 @@ int run() {
     }
     check_append(68, false);
     check_append(16, true);
+    check_append(1023, true, 1);
 #if defined(__linux__)
     check_gpu_gather();
 #endif
