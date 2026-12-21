@@ -335,6 +335,57 @@ width the median was 1400 tok/s.
   tensors an artifact actually carries.
 - `scripts/verify_qsa_gguf.py` is the offline preflight for a downloaded QSA GGUF.
 
+### `models/qwen3_5` — QSA lookahead selection
+
+- `NINFER_QSA_LOOKAHEAD=1` (also `l-4`) prepares the next full-attention layer's
+  indexer at the preceding full-attention layer, using the target layer's input
+  normalization on that earlier residual. `NINFER_QSA_LOOKAHEAD=l-8` uses the
+  residual from two full-attention layers earlier. Consecutive targets have
+  independent pending selection buffers, so preparing L19 does not overwrite L15.
+  L03 has no prepared source and always computes its own selection in place.
+- L03 and L07 always have a host-resident option with the ordinary streamed path.
+  L03 is the only full host copy for off/l-4; l-8 additionally keeps L07 resident
+  and starts SSD offload at L11. The same layer-count rule drives host-plane
+  allocation and memory accounting: all layers without SSD, one layer for off/l-4
+  and two layers for l-8. The shared staging validity check covers lane, layer,
+  tenure generation and covered position, and narrow calls invalidate it.
+- The SSD prefetch mailbox has one request per lane, capped at 32 concurrent
+  requests. Each SSD layer can hold one pending request while another is being
+  collected. Pool reservation runs on the device before the host wait, while the
+  hot copy remains ordered after the prefetch and the current append.
+
+### `ops/qsa_ssd_kv` — SSD-backed KV offload
+
+- `QsaSsdTier` keeps authoritative BF16 K/V in one append-only file per
+  (lane, layer), fronted by a pinned host hot pool. Records contain all K/V heads
+  of a four-token block, so SSD runs match the QSA indexer block exactly. A SIEVE
+  map tracks hot slots, dirty generations, flush state and the frontier. Lane
+  reset waits for pending I/O and truncates both map and file; failed resets
+  quarantine the lane until admission retries successfully.
+- Reader workers deduplicate claims, acquire slots with a deadline, sort batched
+  requests by file and offset, and publish errors instead of leaving a mailbox
+  stuck. Read and write queues cancel and drain failed io_uring operations before
+  releasing caller buffers. `NINFER_QSA_SSD_READERS` remains an optional diagnostic
+  override; increasing it is not assumed to help every workload.
+- Prefill uses bounded pinned read slots and a GPU gather kernel instead of a
+  full-layer host staging copy. Each chunk of at most 64 MiB is prepared and then
+  gathered before its slot is reused, which keeps long-context reads correct
+  without allocating a full session of host KV. Hot slots and read slots stay
+  pinned until their gather event retires. A dedicated history loader prepares
+  the next full-attention layer while the main CUDA stream gathers the current
+  one, with explicit Preparing/Ready/Gathering ownership.
+- Wide and narrow append paths both allocate and update metadata per four-token
+  block rather than per token. The wide path splits map update, parallel K/V copy
+  and finalization. Finalization uses a block-wide prefix sum to write flush ring
+  entries in parallel while preserving block order, generation and overflow
+  behavior. Host memory accounting includes maps, hot pools, gather slots,
+  mailboxes and wide-append state.
+- `tests/ops/test_qsa_ssd_kv.cpp` independently checks collect results, narrow
+  and wide append state, flush entries, K/V bytes and gather results over hot and
+  SSD sources. Coverage includes narrow/wide boundaries, rejected-draft rewrites,
+  non-aligned 257-block appends, and a 64 MiB-plus gather that would overwrite an
+  unchunked read slot. CPU-oracle, racecheck and synccheck runs are clean.
+
 ### Tests
 
 - Operator: `tests/ops/test_qsa_indexer.cpp` covers the 24-over-4 select, the
