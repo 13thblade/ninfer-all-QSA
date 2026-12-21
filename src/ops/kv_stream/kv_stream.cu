@@ -622,10 +622,9 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void kv_stream_resolve_hot(const KvStreamMap& map, const Tensor& first_position,
-                           const Tensor& selected, const Tensor& counts,
-                           const KvStreamHotSource& hot, const PagedKVLayerView& pool,
-                           bool draft_columns, cudaStream_t stream) {
+void kv_stream_reserve_hot(const KvStreamMap& map, const Tensor& first_position,
+                           const Tensor& selected, const Tensor& counts, bool draft_columns,
+                           cudaStream_t stream) {
     require(map.table != nullptr, "an empty map");
     require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
                 selected.ne[0] >= 1 && selected.ne[0] <= kQsaTopBlocksMax && selected.ne[1] > 0,
@@ -640,6 +639,14 @@ void kv_stream_resolve_hot(const KvStreamMap& map, const Tensor& first_position,
             "counts must be contiguous I32 [tokens]");
     require(first_position.dtype == DType::I32 && first_position.data != nullptr,
             "first_position must be a device I32 word");
+    resolve_kernel<<<1, kResolveThreads, 0, stream>>>(
+        map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
+        static_cast<int*>(counts.data), tokens, stride, draft_columns);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_copy_hot(const KvStreamMap& map, const KvStreamHotSource& hot,
+                        const PagedKVLayerView& pool, cudaStream_t stream) {
     require(hot.base != nullptr && hot.table != nullptr && hot.record_bytes % 16 == 0 &&
                 hot.plane_count > 0 && hot.plane_count <= 4 && hot.slots > 0,
             "the hot source is incomplete");
@@ -675,12 +682,16 @@ void kv_stream_resolve_hot(const KvStreamMap& map, const Tensor& first_position,
         plane(pool.v_scale_pages, layout.value.scale_leading_extent, layout.value.scale_dtype);
     }
     require(out.count == hot.plane_count, "the hot source plane count does not match the pool");
-    resolve_kernel<<<1, kResolveThreads, 0, stream>>>(
-        map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
-        static_cast<int*>(counts.data), tokens, stride, draft_columns);
-    CUDA_CHECK(cudaGetLastError());
     copy_hot_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, hot, out);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_resolve_hot(const KvStreamMap& map, const Tensor& first_position,
+                           const Tensor& selected, const Tensor& counts,
+                           const KvStreamHotSource& hot, const PagedKVLayerView& pool,
+                           bool draft_columns, cudaStream_t stream) {
+    kv_stream_reserve_hot(map, first_position, selected, counts, draft_columns, stream);
+    kv_stream_copy_hot(map, hot, pool, stream);
 }
 
 void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,

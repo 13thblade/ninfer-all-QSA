@@ -2286,12 +2286,15 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                 ops::QsaSsdTier* const ssd = qsa_stream->ssd;
                 const auto ssd_layer_index = static_cast<std::uint32_t>(full_attention_index);
                 if (narrow_call) {
+                    // Pool reservation only touches device metadata. Overlap it with the host
+                    // prefetch wait; the hot copy still follows the wait and this call's append.
+                    ops::kv_stream_reserve_hot(stream_layer->map, first, selected, counts,
+                                               verifying, stream);
                     ssd->wait_prefetch(lane, ssd_layer_index);
                     ssd->append(k_span, v_span, call_positions, lane, ssd_layer_index, stream);
-                    ops::kv_stream_resolve_hot(
-                        stream_layer->map, first, selected, counts,
-                        ssd->hot_source(lane, ssd_layer_index), stream_layer->pool, verifying,
-                        stream);
+                    ops::kv_stream_copy_hot(stream_layer->map,
+                                            ssd->hot_source(lane, ssd_layer_index),
+                                            stream_layer->pool, stream);
                     ssd->seal_stream(lane, ssd_layer_index, stream);
                     read = stream_layer->pool;
                     qsa_stream->staged_lane  = -1;

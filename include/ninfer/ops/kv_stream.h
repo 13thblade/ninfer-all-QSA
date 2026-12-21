@@ -159,6 +159,14 @@ void kv_stream_resolve_hot(const KvStreamMap& map, const Tensor& first_position,
                            const KvStreamHotSource& hot, const PagedKVLayerView& pool,
                            bool draft_columns, cudaStream_t stream);
 
+// Split form for SSD prefetch overlap: reserve touches only the device pool map and may run while
+// the host waits; copy runs after the hot-pool prefetch and this call's hot append have completed.
+void kv_stream_reserve_hot(const KvStreamMap& map, const Tensor& first_position,
+                           const Tensor& selected, const Tensor& counts, bool draft_columns,
+                           cudaStream_t stream);
+void kv_stream_copy_hot(const KvStreamMap& map, const KvStreamHotSource& hot,
+                        const PagedKVLayerView& pool, cudaStream_t stream);
+
 // Evicts the resident blocks among [first_block, end_block).
 void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
                      cudaStream_t stream);
