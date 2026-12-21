@@ -69,14 +69,18 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
-// NINFER_QSA_LOOKAHEAD=1: the indexer of every full-attention layer after the first runs at
-// the end of the previous full-attention layer, three layers early (TextContext::
-// qsa_lookahead_prepare). Unset, empty, "0", "false" and "off" keep the indexer in place.
-bool qsa_lookahead_requested() {
+// NINFER_QSA_LOOKAHEAD=1/l-4 keeps the original previous-full-layer route; l-8 prepares the
+// target indexer two full-attention layers early. Unset, empty, "0", "false" and "off" disable it.
+int qsa_lookahead_layers() {
     const char* setting = std::getenv("NINFER_QSA_LOOKAHEAD");
-    if (setting == nullptr || setting[0] == '\0') { return false; }
-    return std::strcmp(setting, "0") != 0 && std::strcmp(setting, "false") != 0 &&
-           std::strcmp(setting, "off") != 0;
+    if (setting == nullptr || setting[0] == '\0') { return 0; }
+    const std::string_view value(setting);
+    if (value == "0" || value == "false" || value == "off") { return 0; }
+    if (value == "1" || value == "true" || value == "on" || value == "4" || value == "l-4") {
+        return 4;
+    }
+    if (value == "8" || value == "l-8") { return 8; }
+    throw std::invalid_argument("NINFER_QSA_LOOKAHEAD must be off, 1/l-4 or l-8");
 }
 
 void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stream) {
@@ -2087,19 +2091,18 @@ void TextContext::qsa_lookahead_prepare(const BlockParameters& target, int targe
     // The selection planes are allocated before the scratch scope opens: they outlive this
     // call until the target layer consumes them three layers later, and every preparing layer
     // of the pass reuses them (a pass's call keeps its parts and widths throughout).
-    qsa_lookahead_pending_.target_full_index = -1;
-    qsa_lookahead_pending_.total             = T;
-    qsa_lookahead_pending_.dense_prefill     = dense_prefill;
-    if (!dense_prefill && qsa_lookahead_pending_.selected.size() != parts.size()) {
-        qsa_lookahead_pending_.selected.clear();
-        qsa_lookahead_pending_.counts.clear();
-        qsa_lookahead_pending_.selected.reserve(parts.size());
-        qsa_lookahead_pending_.counts.reserve(parts.size());
+    QsaLookaheadPending& pending = qsa_lookahead_pending_;
+    pending.total = T;
+    pending.dense_prefill = dense_prefill;
+    if (!dense_prefill && pending.selected.size() != parts.size()) {
+        pending.selected.clear();
+        pending.counts.clear();
+        pending.selected.reserve(parts.size());
+        pending.counts.reserve(parts.size());
         for (const QsaCallPart& part : parts) {
-            qsa_lookahead_pending_.selected.push_back(workspace::matrix(
+            pending.selected.push_back(workspace::matrix(
                 work_, DType::I32, static_cast<std::int32_t>(qsa.block_budget), part.width));
-            qsa_lookahead_pending_.counts.push_back(
-                workspace::vector(work_, DType::I32, part.width));
+            pending.counts.push_back(workspace::vector(work_, DType::I32, part.width));
         }
     }
     auto scope = work_.scope();
@@ -2116,8 +2119,8 @@ void TextContext::qsa_lookahead_prepare(const BlockParameters& target, int targe
         qsa_indexer_append_select(
             qsa, h, basis, call_positions, rope_for_op, part.column, part.width,
             sequence_lanes_[part_index], target_full_index, phase, dense_prefill,
-            dense_prefill ? nullptr : &qsa_lookahead_pending_.selected[part_index],
-            dense_prefill ? nullptr : &qsa_lookahead_pending_.counts[part_index], stream);
+            dense_prefill ? nullptr : &pending.selected[part_index],
+            dense_prefill ? nullptr : &pending.counts[part_index], stream);
         // --hostKV-resident: the target layer (full index >= 1) reads its KV from the pinned hot
         // pool; publish the prefetch of its selected blocks now so the worker fills the missing
         // blocks while the GDN layers between here and the target layer run.
@@ -2127,12 +2130,12 @@ void TextContext::qsa_lookahead_prepare(const BlockParameters& target, int targe
             static_cast<std::uint32_t>(part.width) <= stream_state->width) {
             stream_state->ssd->request_prefetch(
                 sequence_lanes_[part_index], static_cast<std::uint32_t>(target_full_index),
-                qsa_lookahead_pending_.selected[part_index],
-                qsa_lookahead_pending_.counts[part_index], call_positions.data, part.width,
+                pending.selected[part_index], pending.counts[part_index], call_positions.data,
+                part.width,
                 stream);
         }
     }
-    qsa_lookahead_pending_.target_full_index = target_full_index;
+    pending.target_full_index = target_full_index;
 }
 
 void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden, InputBasis basis,
@@ -2170,10 +2173,10 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
     const float scale =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim)));
     qwen3_5::QsaStreamState* qsa_stream = qsa_indexer_->stream;
-    // --hostKV-resident: layer 0 (L03) keeps its pinned host copy and the original stream path;
-    // layers 1.. (L07 on) keep their KV in the SSD tier's pinned hot pool / SSD files.
+    // L03 always keeps its pinned host copy; l-8 keeps L07 there too because its selection is
+    // computed in place. Later layers use the SSD tier's pinned hot pool / SSD files.
     const bool ssd_layer = qsa_stream != nullptr && qsa_stream->ssd != nullptr &&
-                           full_attention_index >= 1;
+                           full_attention_index >= (qsa_lookahead_distance_ == 8 ? 2 : 1);
     // --qsa-prefill forces sparse prefill; otherwise NINFER_QSA_DENSE_PREFILL=0 keeps its legacy
     // meaning of "not dense". The default (no flag, no env) keeps prefill dense.
     const bool dense_prefill = qsa_dense_prefill(phase);
@@ -2183,6 +2186,7 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
     const bool prepared = qsa_lookahead_ &&
                           qsa_lookahead_pending_.target_full_index == full_attention_index &&
                           qsa_lookahead_pending_.total == T;
+    QsaLookaheadPending* const prepared_state = prepared ? &qsa_lookahead_pending_ : nullptr;
 
     for (std::size_t part_index = 0; part_index < parts.size(); ++part_index) {
         const QsaCallPart& part  = parts[part_index];
@@ -2218,12 +2222,12 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                                       dense_prefill ? nullptr : &counts, stream);
         } else if (!dense_prefill) {
             // The selection the previous full-attention layer prepared for this one.
-            if (qsa_lookahead_pending_.selected.size() != parts.size() ||
-                qsa_lookahead_pending_.counts.size() != parts.size()) {
+            if (prepared_state->selected.size() != parts.size() ||
+                prepared_state->counts.size() != parts.size()) {
                 throw std::logic_error("QSA lookahead selection does not match the call's parts");
             }
-            selected = qsa_lookahead_pending_.selected[part_index];
-            counts   = qsa_lookahead_pending_.counts[part_index];
+            selected = prepared_state->selected[part_index];
+            counts   = prepared_state->counts[part_index];
         }
         // Without the lookahead preparation the selection was just computed at this layer; a
         // narrow SSD call publishes its prefetch here and waits below (no overlap, still correct).
@@ -2491,6 +2495,7 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
             ops::kv_stream_evict(stream_layer->map, first_block, end_block, stream);
         }
     }
+    if (prepared) { prepared_state->target_full_index = -1; }
 }
 
 void TextContext::attn_merge_output(const BlockParameters& w, Tensor& x,
@@ -3234,7 +3239,8 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     const std::uint32_t end = parameters_.text.stage_end(stage);
     // --qsa-lookahead (NINFER_QSA_LOOKAHEAD=1): off unless the QSA indexer is bound; a pass
     // never carries a pending selection over from an earlier one.
-    qsa_lookahead_         = qsa_indexer_ != nullptr && qsa_lookahead_requested();
+    qsa_lookahead_distance_ = qsa_lookahead_layers();
+    qsa_lookahead_          = qsa_indexer_ != nullptr && qsa_lookahead_distance_ != 0;
     qsa_lookahead_pending_ = {};
     // The adapters' measures start from the residual the stage receives.
     steer(ops::SteerResidualStep::Measure, 0, -1, x);
@@ -3335,15 +3341,23 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
             if constexpr (Tap::enabled) {
                 tap.capture_layer(static_cast<int>(layer), x, ctx_.stream);
             }
-            if (qsa_lookahead_ && full) {
-                // --qsa-lookahead: the next full-attention layer's indexer runs here, on this
-                // layer's output residual, before the three GDN layers that separate them.
+            if (qsa_lookahead_ && (qsa_lookahead_distance_ != 4 || full)) {
+                // l-4 preserves the previous-full-layer route. l-8 uses the residual from two
+                // full-attention layers earlier and does not prepare at L03/L07.
                 std::uint32_t target_layer = end;
-                for (std::uint32_t next = layer + 1; next < end; ++next) {
-                    if (config_.layer_types[next] == MixerKind::FullAttention) {
-                        target_layer = next;
-                        break;
+                if (qsa_lookahead_distance_ == 4) {
+                    for (std::uint32_t next = layer + 1; next < end; ++next) {
+                        if (config_.layer_types[next] == MixerKind::FullAttention) {
+                            target_layer = next;
+                            break;
+                        }
                     }
+                } else if (layer + qsa_lookahead_distance_ < end &&
+                           config_.layer_types[layer + qsa_lookahead_distance_] ==
+                               MixerKind::FullAttention &&
+                           (qsa_lookahead_distance_ != 8 ||
+                            (compact >= 2 && compact % 2 == 0))) {
+                    target_layer = layer + qsa_lookahead_distance_;
                 }
                 if (target_layer < end) {
                     const auto& target_block = parameters_.text.layers[target_layer];
@@ -4127,7 +4141,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         run_stage_layers(0, x, ph, tap);
         return;
     }
-    if (qsa_indexer_ != nullptr && qsa_lookahead_requested()) {
+    if (qsa_indexer_ != nullptr && qsa_lookahead_layers() != 0) {
         throw std::logic_error(
             "NINFER_QSA_LOOKAHEAD requires single-device execution (no tensor parallelism or "
             "pipeline stages)");

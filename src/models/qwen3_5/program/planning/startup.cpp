@@ -59,15 +59,25 @@ namespace {
 using execution::dimension;
 namespace workspace = execution::workspace;
 
-// NINFER_QSA_LOOKAHEAD=1 (TextContext::qsa_lookahead_prepare): the lookahead path holds one
-// selection plane per call part in the workspace from the preparing layer until the target
-// layer consumes it, so the layout reserves that block once for the pass.
-bool qsa_lookahead_requested() {
+// The lookahead path holds one selection plane per call part from the preparing layer until the
+// target consumes it, so the layout reserves that block once for the pass.
+int qsa_lookahead_layers_impl() {
     const char* setting = std::getenv("NINFER_QSA_LOOKAHEAD");
-    if (setting == nullptr || setting[0] == '\0') { return false; }
+    if (setting == nullptr || setting[0] == '\0') { return 0; }
     const std::string_view value(setting);
-    return value != "0" && value != "false" && value != "off";
+    if (value == "0" || value == "false" || value == "off") { return 0; }
+    if (value == "1" || value == "true" || value == "on" || value == "4" || value == "l-4") {
+        return 4;
+    }
+    if (value == "8" || value == "l-8") { return 8; }
+    throw std::invalid_argument("NINFER_QSA_LOOKAHEAD must be off, 1/l-4 or l-8");
 }
+
+} // namespace
+
+int qsa_lookahead_layers() { return qsa_lookahead_layers_impl(); }
+
+namespace {
 
 // --kv-resident's "auto" is resolved exactly as upstream qwen4_exp_core.cpp:337-338
 // does: device experts keep every position resident, while host/disk experts
@@ -1013,7 +1023,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // The parts' widths sum to `last`, and each of the at most kMaximumPrefillSegments
         // parts may pad two planes to the 256-byte alignment, so the block covers the words plus
         // that worst-case padding.
-        if (plan.qsa && qsa_lookahead_requested()) {
+        if (plan.qsa && qsa_lookahead_layers() != 0) {
             for (const auto& block : parameters.text.layers) {
                 const auto* attention =
                     std::get_if<execution::AttentionParameters>(&block.mixer);

@@ -922,12 +922,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             throw std::logic_error("QSA KV stream planes do not match the lanes and layers");
         }
         const bool ssd_tier = plan.host_kv_resident_positions != 0;
-        // The pinned host copies are the streaming RAM cost: every lane, every layer, except
-        // under --hostKV-resident where only layer 0 (L03) keeps its full copy and layers 1..
-        // live in the SSD tier's pinned hot pools and prefill staging.
+        // L03 always keeps a full host copy; l-8 also keeps L07 because it does not prepare
+        // lookahead selections. Later layers live in the SSD tier's hot pools and gather slots.
+        const std::uint32_t first_ssd_layer = qsa_lookahead_layers() == 8 ? 2 : 1;
         const std::uint64_t host_total =
             host_bytes * static_cast<std::uint64_t>(stream.lanes) *
-            (ssd_tier ? 1ULL : static_cast<std::uint64_t>(stream.layers));
+            (ssd_tier ? first_ssd_layer : static_cast<std::uint64_t>(stream.layers));
         const Tensor pool0_region = plan.persistent.qsa_stream_pool[0].bind(backing);
         const PagedKVLayerView pool_template =
             make_view(pool0_region.data, ops::kKvStreamPageTokens, slots,
@@ -937,6 +937,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         if (ssd_tier) {
             ssd_config.lanes                   = stream.lanes;
             ssd_config.layers                  = stream.layers;
+            ssd_config.first_layer             = first_ssd_layer;
             ssd_config.capacity                = plan.capacity;
             ssd_config.host_resident_positions = plan.host_kv_resident_positions;
             ssd_config.pages                   = stream.pages;
@@ -984,7 +985,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                 map.lane        = lane;
                 QsaStreamLayerState layer_state{};
                 layer_state.map = map;
-                if (!ssd_tier || layer == 0) {
+                if (!ssd_tier || layer < first_ssd_layer) {
                     qsa_stream_host.push_back(
                         std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(host_bytes)));
                     layer_state.host = make_view(qsa_stream_host.back()->data(), kPagedKVPageSize,
@@ -999,9 +1000,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         }
         if (ssd_tier) {
             std::vector<ops::QsaSsdTier::LayerInit> init_layers;
-            init_layers.reserve(static_cast<std::size_t>(stream.lanes) * (stream.layers - 1));
+            init_layers.reserve(static_cast<std::size_t>(stream.lanes) *
+                                (stream.layers - first_ssd_layer));
             for (std::uint32_t lane = 0; lane < stream.lanes; ++lane) {
-                for (std::uint32_t layer = 1; layer < stream.layers; ++layer) {
+                for (std::uint32_t layer = first_ssd_layer; layer < stream.layers; ++layer) {
                     const std::size_t index =
                         static_cast<std::size_t>(lane) * stream.layers + layer;
                     init_layers.push_back(ops::QsaSsdTier::LayerInit{

@@ -657,6 +657,7 @@ private:
     // each full-attention layer after the first runs three layers early, at the end of the
     // previous full-attention layer. Off by default.
     bool qsa_lookahead_ = false;
+    int qsa_lookahead_distance_ = 4;
     // The selection prepared at the previous full-attention layer's end for the next one. The
     // planes live in workspace from the pass's first preparation until the pass ends and every
     // preparing layer of the pass reuses them; `target_full_index` is -1 when nothing is pending.

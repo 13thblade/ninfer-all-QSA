@@ -24,6 +24,8 @@ namespace ninfer::models::qwen3_5::detail {
 
 using TensorLayout = TensorRegion;
 
+int qsa_lookahead_layers();
+
 // Columns a causal-scoring flush projects through the head: 1024, or 512 with FP32 logits, so the
 // logits tile keeps its bytes.
 inline constexpr std::uint32_t kCausalScoreMaximumTile = 1024;

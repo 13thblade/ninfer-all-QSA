@@ -95,7 +95,8 @@ class QsaSsdTier {
 public:
     struct Config {
         std::uint32_t lanes = 1;
-        std::uint32_t layers = 0; // full-attention layers; layer 0 (L03) stays on the host copy
+        std::uint32_t layers = 0; // full-attention layers; L03 (and L07 for l-8) stays on host
+        std::uint32_t first_layer = 1; // first full-attention index backed by SSD
         std::uint32_t capacity = 0;
         std::uint32_t host_resident_positions = 0;
         std::uint32_t pages = 0;         // 64-token pages of --max-context
@@ -110,7 +111,7 @@ public:
     };
     struct LayerInit {
         std::uint32_t lane  = 0;
-        std::uint32_t layer = 0; // full_attention_index (>= 1)
+        std::uint32_t layer = 0; // full_attention_index (>= first_layer)
         PagedKVLayerView pool;   // this (lane, layer)'s GPU stream pool view
     };
     struct Stats {

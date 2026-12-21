@@ -681,10 +681,11 @@ struct QsaSsdTier::Impl {
     }
 
     Layer& layer_at(std::uint32_t lane, std::uint32_t layer) {
-        if (lane >= config.lanes || layer < 1 || layer >= config.layers) {
+        if (lane >= config.lanes || layer < config.first_layer || layer >= config.layers) {
             throw std::out_of_range("QSA SSD layer is out of range");
         }
-        return *layers[static_cast<std::size_t>(lane) * layers_per_lane + (layer - 1)];
+        return *layers[static_cast<std::size_t>(lane) * layers_per_lane +
+                       (layer - config.first_layer)];
     }
 
     RequestSlot* slot_at(int index) {
@@ -1589,7 +1590,8 @@ struct QsaSsdTier::Impl {
 };
 
 std::uint64_t QsaSsdTier::pinned_bytes(const Config& config, std::uint64_t* staging_bytes) {
-    if (config.layers < 2 || config.lanes == 0 || config.host_resident_positions == 0 ||
+    if (config.layers <= config.first_layer || config.first_layer == 0 || config.lanes == 0 ||
+        config.host_resident_positions == 0 ||
         config.capacity == 0 || config.pages == 0 || config.heads == 0) {
         throw std::invalid_argument("QSA SSD tier geometry is incomplete");
     }
@@ -1604,7 +1606,7 @@ std::uint64_t QsaSsdTier::pinned_bytes(const Config& config, std::uint64_t* stag
     const std::uint64_t blocks =
         static_cast<std::uint64_t>(config.pages) * (kPagedKVPageSize / kQsaSsdBlockTokens);
     const std::uint64_t regions =
-        static_cast<std::uint64_t>(config.lanes) * (config.layers - 1);
+        static_cast<std::uint64_t>(config.lanes) * (config.layers - config.first_layer);
     const std::uint64_t hot_bytes = regions * slots * layout.record_bytes;
     const std::uint64_t map_bytes =
         regions * qsa_ssd_hot_map_bytes(static_cast<std::int32_t>(blocks),
@@ -1631,7 +1633,8 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
     : impl_(std::make_unique<Impl>()) {
     Impl& im = *impl_;
     im.config = config;
-    if (config.layers < 2 || config.lanes == 0 || config.host_resident_positions == 0 ||
+    if (config.layers <= config.first_layer || config.first_layer == 0 || config.lanes == 0 ||
+        config.host_resident_positions == 0 ||
         config.capacity == 0 || config.pages == 0 || config.heads == 0 || config.directory.empty()) {
         throw std::invalid_argument("QSA SSD tier configuration is incomplete");
     }
@@ -1644,7 +1647,7 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
         throw std::invalid_argument("QSA SSD tier needs the shared identity block table");
     }
     im.layout           = qsa_ssd_record_layout(config.pool_template);
-    im.layers_per_lane  = config.layers - 1;
+    im.layers_per_lane  = config.layers - config.first_layer;
     im.slots            = static_cast<std::uint32_t>(
         (static_cast<std::uint64_t>(config.host_resident_positions) + kQsaSsdBlockTokens - 1) /
         kQsaSsdBlockTokens);
@@ -1695,7 +1698,7 @@ QsaSsdTier::QsaSsdTier(const Config& config, std::vector<LayerInit> init_layers)
     im.paths.reserve(static_cast<std::size_t>(config.lanes) * im.layers_per_lane);
     im.layers.reserve(static_cast<std::size_t>(config.lanes) * im.layers_per_lane);
     for (std::uint32_t lane = 0; lane < config.lanes; ++lane) {
-        for (std::uint32_t layer = 1; layer < config.layers; ++layer) {
+        for (std::uint32_t layer = config.first_layer; layer < config.layers; ++layer) {
             auto L = std::make_unique<Layer>();
             L->lane  = lane;
             L->layer = layer;
@@ -2024,7 +2027,7 @@ void QsaSsdTier::reset_layer(std::uint32_t lane, std::uint32_t layer) {
 void QsaSsdTier::reset_lane(std::uint32_t lane) {
     Impl& im = *impl_;
     if (lane >= im.config.lanes) { return; }
-    for (std::uint32_t layer = 1; layer < im.config.layers; ++layer) {
+    for (std::uint32_t layer = im.config.first_layer; layer < im.config.layers; ++layer) {
         reset_layer(lane, layer);
     }
 }
