@@ -2325,6 +2325,10 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                         ssd->gather_history(lane, ssd_layer_index,
                                             static_cast<std::uint32_t>(first_host),
                                             qsa_stream->staging, stream);
+                        if (first_host != 0 && ssd_layer_index + 1 < qsa_stream->layers) {
+                            ssd->prefetch_history(lane, ssd_layer_index + 1,
+                                                  static_cast<std::uint32_t>(first_host));
+                        }
                     }
                     ops::kv_cache_append(k_span, v_span, call_positions, qsa_stream->staging,
                                          stream);

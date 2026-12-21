@@ -133,6 +133,10 @@ public:
     QsaSsdTier(const QsaSsdTier&)            = delete;
     QsaSsdTier& operator=(const QsaSsdTier&) = delete;
 
+    // Queue CPU history preparation on the dedicated prefill loader. The worker snapshots hot
+    // slots and reads SSD runs into a bounded slot; it does not launch work on the GPU stream.
+    void prefetch_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position);
+
     // Gather blocks [0, ceil(first_position / 4)) of (lane, layer) directly into the caller's
     // paged device staging. Hot-resident and newly read SSD records use the same GPU gather;
     // bounded pinned read slots and hot slots stay pinned until the gather retires on `stream`.
