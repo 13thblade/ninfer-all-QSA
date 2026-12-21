@@ -143,7 +143,7 @@ struct QsaStreamState {
     // original pinned host copy. Null when the tier is off (every layer uses its host copy).
     ops::QsaSsdTier* ssd = nullptr;
     // Host pinned (layer 0, every lane) and device staging bytes, reported at startup.
-    // ssd_bytes is the tier's pinned hot pools, maps, prefill staging and mailboxes.
+    // ssd_bytes is the tier's pinned hot pools, maps, gather read slots and mailboxes.
     std::uint64_t host_bytes    = 0;
     std::uint64_t staging_bytes = 0;
     std::uint64_t ssd_bytes     = 0;
