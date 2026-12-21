@@ -1193,7 +1193,7 @@ struct QsaSsdTier::Impl {
         std::vector<QueuedFileRead> reads;
         while (!stop.load(std::memory_order_acquire)) {
             batch.clear();
-            for (int i = 0; i < kRequestSlots && batch.size() < 8; ++i) {
+            for (int i = 0; i < kRequestSlots && batch.size() < 16; ++i) {
                 RequestSlot* slot = slot_at(i);
                 std::uint32_t expected = 2u;
                 if (!__atomic_compare_exchange_n(&slot->state, &expected, kSlotClaimed, false,
@@ -1237,6 +1237,13 @@ struct QsaSsdTier::Impl {
             }
             bool read_ok = true;
             if (!reads.empty()) {
+                // Keep each destination independent, but present near-sequential offsets to the
+                // NVMe queue instead of the indexer's score order and the mailbox lane order.
+                std::sort(reads.begin(), reads.end(), [](const QueuedFileRead& a,
+                                                         const QueuedFileRead& b) {
+                    if (a.file != b.file) { return a.file < b.file; }
+                    return a.offset < b.offset;
+                });
                 try {
                     queue->read(reads);
                 } catch (const std::exception&) {
