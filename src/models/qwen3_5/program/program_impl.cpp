@@ -1766,6 +1766,11 @@ void ProgramImpl::reset_memory_peaks() noexcept {
 void ProgramImpl::qsa_begin_lane_prefix(std::uint32_t lane, const PreparedPromptData& prompt,
                                         const SequenceState& sequence) {
     if (!qsa_indexer_state.has_value() || lane >= max_concurrency) { return; }
+    if (qsa_ssd_reset_pending[lane]) {
+        (void)ninfer::wait_for_stream(device.stream);
+        qsa_ssd_tier->reset_lane(lane);
+        qsa_ssd_reset_pending[lane] = false;
+    }
     if (qsa_lane_prefix.size() != max_concurrency) { qsa_lane_prefix.resize(max_concurrency); }
     LanePrefixRecord& record = qsa_lane_prefix[lane];
     record.clear();

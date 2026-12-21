@@ -1173,6 +1173,8 @@ public:
     // --hostKV-resident: the SSD tier for layers 1.. (owned here; its worker thread and pinned
     // buffers are destroyed with it, after the compute streams are drained).
     std::unique_ptr<ops::QsaSsdTier> qsa_ssd_tier;
+    // A failed terminal reset quarantines the lane until admission retries it successfully.
+    std::array<bool, kMaximumConcurrency> qsa_ssd_reset_pending{};
     // --kv-resident: one device word per lane, zeroed before each decode round and set by the
     // resolve kernels to the worst overflow code any of the lane's layers reported. The MTP
     // acceptance path reads it on the device, before the host synchronization point.

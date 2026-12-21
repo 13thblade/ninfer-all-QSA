@@ -1887,6 +1887,11 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("--kv-ssd-dir needs --hostKV-resident (the SSD KV tier)");
     }
     if (options.host_kv_resident_positions != 0) {
+        if (options.max_concurrency > 32) {
+            throw std::invalid_argument(
+                "--hostKV-resident supports at most 32 concurrent requests (the SSD prefetch "
+                "mailbox has one slot per lane)");
+        }
         if (!options.qwen38_27b_qsa) {
             throw std::invalid_argument("--hostKV-resident needs --qwen38-27b-qsa");
         }

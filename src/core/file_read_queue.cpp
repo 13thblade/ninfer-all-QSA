@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -30,6 +31,7 @@
 namespace ninfer {
 namespace {
 constexpr std::size_t kAlignment = 4096;
+constexpr std::uint64_t kCancelCompletion = std::uint64_t{1} << 63;
 
 struct AlignedFree {
     void operator()(std::uint8_t* p) const noexcept {
@@ -246,7 +248,9 @@ struct FileReadQueue::Impl {
             // Withdraw unsubmitted reads; completions of consumed ones are still drained.
             const unsigned consumed = acquire(sq_head);
             for (unsigned item = consumed; item != tail; ++item) {
-                auto& slot = slots[entries[sq_array[item & *sq_mask]].user_data];
+                const std::uint64_t data = entries[sq_array[item & *sq_mask]].user_data;
+                if ((data & kCancelCompletion) != 0) { continue; }
+                auto& slot = slots[data];
                 slot.error = error;
                 slot.done = true;
             }
@@ -256,16 +260,20 @@ struct FileReadQueue::Impl {
 #endif
     }
 
-    std::pair<std::size_t, std::int64_t> complete() noexcept {
+    std::optional<std::pair<std::size_t, std::int64_t>> complete(std::size_t group_size,
+                                                                bool& cancel_issued) noexcept {
 #ifdef _WIN32
+        (void)group_size;
+        (void)cancel_issued;
         for (;;) {
             DWORD bytes = 0;
             ULONG_PTR key = 0;
             OVERLAPPED* position = nullptr;
             const BOOL ok = GetQueuedCompletionStatus(port, &bytes, &key, &position, INFINITE);
             if (position != nullptr) {
-                return {static_cast<std::size_t>(position - positions.data()),
-                        ok ? std::int64_t(bytes) : -std::int64_t(GetLastError())};
+                return std::pair<std::size_t, std::int64_t>{
+                    static_cast<std::size_t>(position - positions.data()),
+                    ok ? std::int64_t(bytes) : -std::int64_t(GetLastError())};
             }
             // A port-level error must not free buffers with outstanding reads. Request
             // cancellation and drain each corresponding completion before returning failure.
@@ -278,15 +286,40 @@ struct FileReadQueue::Impl {
             if (head != acquire(cq_tail)) {
                 const auto cqe = completions[head & *cq_mask];
                 release(cq_head, head + 1);
-                return {static_cast<std::size_t>(cqe.user_data), cqe.res};
+                if ((cqe.user_data & kCancelCompletion) != 0) { continue; }
+                return std::pair<std::size_t, std::int64_t>{
+                    static_cast<std::size_t>(cqe.user_data), cqe.res};
             }
-            if (::syscall(__NR_io_uring_enter, ring, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 &&
-                errno != EINTR) {
-                std::this_thread::yield();
+            if (::syscall(__NR_io_uring_enter, ring, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) >= 0 ||
+                errno == EINTR) {
+                continue;
             }
+            if (!cancel_issued) {
+                // A persistent enter error used to spin forever. Cancel every live read by its
+                // user_data, then drain both read and cancellation completions before read()
+                // releases any caller or bounce buffer. Polling the CQ still retires operations
+                // the kernel accepted even if submitting the cancellations also fails.
+                for (std::size_t i = 0; i < group_size; ++i) {
+                    if (slots[i].done) { continue; }
+                    const unsigned tail = acquire(sq_tail);
+                    const unsigned entry = tail & *sq_mask;
+                    auto& sqe = entries[entry];
+                    sqe = {};
+                    sqe.opcode = IORING_OP_ASYNC_CANCEL;
+                    sqe.addr = i;
+                    sqe.user_data = kCancelCompletion | i;
+                    sq_array[entry] = entry;
+                    release(sq_tail, tail + 1);
+                }
+                flush();
+                cancel_issued = true;
+            }
+            std::this_thread::yield();
         }
 #else
-        return {};
+        (void)group_size;
+        (void)cancel_issued;
+        return std::nullopt;
 #endif
     }
 
@@ -304,11 +337,14 @@ struct FileReadQueue::Impl {
             for (std::size_t i = 0; i < group.size(); ++i) {
                 if (!slots[i].done) { enqueue(i, group[i].file); }
             }
+            bool cancel_issued = false;
             for (;;) {
                 flush();
                 if (std::all_of(slots.begin(), slots.begin() + group.size(),
                                 [](const auto& slot) { return slot.done; })) { break; }
-                const auto [index, result] = complete();
+                const auto completion = complete(group.size(), cancel_issued);
+                if (!completion) { continue; }
+                const auto [index, result] = *completion;
                 auto& slot = slots[index];
                 if (result <= 0) {
                     // Zero means EOF. Use a platform-independent sentinel for a short range.

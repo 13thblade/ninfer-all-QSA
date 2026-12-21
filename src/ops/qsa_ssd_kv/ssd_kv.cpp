@@ -66,6 +66,7 @@ constexpr int kReservedSlots                = kAppendBatchTokens / 4 + 1;
 constexpr int kEvictGuardBlocks             = 8;  // last blocks (speculative drafts) stay resident
 constexpr std::uint32_t kMinHostPositions   = 128;
 constexpr std::uint32_t kNoRefRound         = 0xFFFFFFFFu;
+constexpr std::uint64_t kCancelCompletion   = std::uint64_t{1} << 63;
 bool ssd_debug() {
     static const bool on = std::getenv("NINFER_QSA_SSD_DEBUG") != nullptr;
     return on;
@@ -245,6 +246,7 @@ private:
         std::vector<std::uint8_t> finished(n, 0);
         std::size_t active = n;
         bool ok = true;
+        bool cancel_issued = false;
         const auto enqueue = [&](std::size_t j) {
             const auto& op = ops[base + j];
             const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
@@ -265,7 +267,9 @@ private:
             const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_ACQUIRE);
             for (unsigned item = consumed; item != tail; ++item) {
                 const unsigned idx = sq_array_[item & *sq_mask_];
-                const std::size_t j = static_cast<std::size_t>(entries_[idx].user_data);
+                const std::uint64_t data = entries_[idx].user_data;
+                if ((data & kCancelCompletion) != 0) { continue; }
+                const std::size_t j = static_cast<std::size_t>(data);
                 if (!finished[j]) {
                     finished[j] = 1;
                     --active;
@@ -283,7 +287,25 @@ private:
                 if (head != tail) { break; }
                 const long r = ::syscall(__NR_io_uring_enter, ring_, 0, 1,
                                          IORING_ENTER_GETEVENTS, nullptr, 0);
-                if (r < 0 && errno != EINTR) { std::this_thread::yield(); }
+                if (r < 0 && errno != EINTR) {
+                    if (!cancel_issued) {
+                        for (std::size_t j = 0; j < n; ++j) {
+                            if (finished[j]) { continue; }
+                            const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
+                            const unsigned entry = tail & *sq_mask_;
+                            io_uring_sqe& sqe = entries_[entry];
+                            sqe = {};
+                            sqe.opcode = IORING_OP_ASYNC_CANCEL;
+                            sqe.addr = j;
+                            sqe.user_data = kCancelCompletion | j;
+                            sq_array_[entry] = entry;
+                            __atomic_store_n(sq_tail_, tail + 1, __ATOMIC_RELEASE);
+                        }
+                        if (!flush_sq()) { withdraw_unsubmitted(); }
+                        cancel_issued = true;
+                    }
+                    std::this_thread::yield();
+                }
             }
             bool need_flush = false;
             for (;;) {
@@ -292,6 +314,7 @@ private:
                 if (head == tail) { break; }
                 const auto cqe = completions_[head & *cq_mask_];
                 __atomic_store_n(cq_head_, head + 1, __ATOMIC_RELEASE);
+                if ((cqe.user_data & kCancelCompletion) != 0) { continue; }
                 const std::size_t j = static_cast<std::size_t>(cqe.user_data);
                 if (finished[j]) { continue; }
                 if (cqe.res > 0) {
@@ -754,6 +777,7 @@ struct QsaSsdTier::Impl {
     // Called under L.mutex with a unique_lock so waiting for the writer releases the layer.
     int acquire_slot_locked(std::unique_lock<std::mutex>& lock, Layer& L, std::uint32_t round) {
         auto& m = L.map;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
         for (;;) {
             const int fc = load_acquire(&m.control[kQsaSsdFreeCount]);
             if (fc > 0) {
@@ -766,6 +790,9 @@ struct QsaSsdTier::Impl {
             if (load_acquire(&m.control[kQsaSsdError]) != 0 ||
                 !has_flushable_locked(L) || stop.load(std::memory_order_acquire)) {
                 return -1;
+            }
+            if (std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("QSA SSD flush writer timed out acquiring a hot slot");
             }
             L.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
@@ -1222,15 +1249,23 @@ struct QsaSsdTier::Impl {
         wait_staging_copy(lane);
         const std::uint32_t limit = std::min(used_blocks, blocks);
         int frontier = -1;
-        {
-            std::lock_guard<std::mutex> lock(L.mutex);
-            wait_kernel(L);
-            const int err = load_acquire(&L.map.control[kQsaSsdError]);
-            if (err != 0) {
-                throw std::runtime_error("QSA SSD hot pool error (code " + std::to_string(err) +
-                                         ") at lane " + std::to_string(lane) + ", layer " +
-                                         std::to_string(layer));
+        std::unique_lock<std::mutex> lock(L.mutex);
+        wait_kernel(L);
+        const int err = load_acquire(&L.map.control[kQsaSsdError]);
+        if (err != 0) {
+            throw std::runtime_error("QSA SSD hot pool error (code " + std::to_string(err) +
+                                     ") at lane " + std::to_string(lane) + ", layer " +
+                                     std::to_string(layer));
+        }
+        L.host_io_busy = true;
+        struct HostIoGuard {
+            Layer& layer;
+            ~HostIoGuard() {
+                layer.host_io_busy = false;
+                layer.cv.notify_all();
             }
+        } host_io_guard{L};
+        {
             frontier = load_acquire(&L.map.control[kQsaSsdFrontierBlock]);
             prefill_slots.resize(limit);
             for (std::uint32_t b = 0; b < limit; ++b) {
@@ -1240,7 +1275,9 @@ struct QsaSsdTier::Impl {
                 }
             }
         }
-        // Validate missing blocks before touching staging.
+        lock.unlock();
+        // Validate missing blocks before touching staging. The layer pin keeps every snapshotted
+        // hot slot resident until all host reads and the staging scatter have completed.
         for (std::uint32_t b = 0; b < limit; ++b) {
             if (prefill_slots[b] < 0 && static_cast<int>(b) >= frontier) {
                 throw std::runtime_error("QSA SSD prefill history block " + std::to_string(b) +
@@ -1668,6 +1705,10 @@ void QsaSsdTier::wait_prefetch(std::uint32_t lane, std::uint32_t layer) {
     for (;;) {
         if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 3u) { break; }
         if (std::chrono::steady_clock::now() > deadline) {
+            // Keep the mailbox claimed until its worker retires: freeing it here would let a new
+            // request alias a slot the worker can still publish. The sticky layer error prevents
+            // further use, and a later wait consumes the completed mailbox before reset fails.
+            store_release(&L.map.control[kQsaSsdError], 8);
             throw std::runtime_error("QSA SSD prefetch timed out (lane " + std::to_string(lane) +
                                      ", layer " + std::to_string(layer) + ")");
         }
@@ -1700,6 +1741,7 @@ void QsaSsdTier::wait_prefetch(std::uint32_t lane, std::uint32_t layer) {
             case 2: what = "flush ring overflowed"; break;
             case 3: what = "SSD write failed"; break;
             case 4: what = "append wrote a mid-record token whose block was not resident"; break;
+            case 8: what = "prefetch timed out; the lane must be reset before reuse"; break;
         }
         throw std::runtime_error(std::string("QSA SSD hot pool error (code ") +
                                  std::to_string(hot_error) + ": " + what + ") (lane " +
@@ -1803,27 +1845,29 @@ void QsaSsdTier::reset_layer(std::uint32_t lane, std::uint32_t layer) {
     std::unique_lock<std::mutex> lock(L.mutex);
     im.wait_kernel(L);
     L.resetting = true;
+    struct ResetGuard {
+        Layer& layer;
+        ~ResetGuard() {
+            layer.resetting = false;
+            layer.cv.notify_all();
+        }
+    } reset_guard{L};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-    while (L.writes_pending > 0) {
+    while (L.host_io_busy || L.writes_pending > 0) {
         if (std::chrono::steady_clock::now() > deadline ||
             im.stop.load(std::memory_order_acquire)) {
-            L.resetting = false;
-            throw std::runtime_error("QSA SSD reset timed out waiting for pending writes");
+            throw std::runtime_error("QSA SSD reset timed out waiting for pending I/O");
         }
         L.cv.wait_for(lock, std::chrono::milliseconds(1));
     }
 #if defined(__linux__)
     if (::ftruncate(L.fd, 0) != 0) {
-        L.resetting = false;
         throw std::runtime_error("QSA SSD tier cannot truncate " + L.path + ": " +
                                  std::strerror(errno));
     }
 #endif
     init_hot_map(L);
     L.flushed_blocks = 0;
-    L.resetting = false;
-    lock.unlock();
-    L.cv.notify_all();
 }
 
 void QsaSsdTier::reset_lane(std::uint32_t lane) {

@@ -25,6 +25,7 @@
 #include "core/device_wait.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -77,10 +78,16 @@ void ProgramImpl::qsa_end_lane_tenure(std::uint32_t lane) noexcept {
     // --hostKV-resident: the lane's SSD tier files and hot pools belong to the tenure too; drain
     // the device stream that may still read/write them, then truncate and reset every layer.
     if (qsa_stream_state->ssd != nullptr) {
+        qsa_ssd_reset_pending[lane] = true;
         try {
             (void)ninfer::wait_for_stream(device.stream);
             qsa_stream_state->ssd->reset_lane(lane);
-        } catch (...) {}
+            qsa_ssd_reset_pending[lane] = false;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "QSA SSD lane %u reset deferred: %s\n", lane, error.what());
+        } catch (...) {
+            std::fprintf(stderr, "QSA SSD lane %u reset deferred\n", lane);
+        }
     }
 }
 
