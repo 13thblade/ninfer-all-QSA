@@ -11,14 +11,15 @@ namespace ninfer::ops::qsa_ssd_detail {
 namespace {
 
 __global__ void __launch_bounds__(256)
-    gather_bf16_kernel(const unsigned char* const* __restrict__ sources, int blocks,
+    gather_bf16_kernel(const unsigned char* const* __restrict__ sources, int first_block,
+                       int blocks,
                        QsaSsdRecordLayout layout, unsigned char* __restrict__ k,
                        unsigned char* __restrict__ v) {
     __shared__ const unsigned char* source;
     if (threadIdx.x == 0) { source = sources[blockIdx.x]; }
     __syncthreads();
     constexpr int kBlocksPerPage = kPagedKVPageSize / kQsaSsdBlockTokens;
-    const int b = blockIdx.x;
+    const int b = first_block + blockIdx.x;
     const int page = b / kBlocksPerPage;
     const int within = (b % kBlocksPerPage) * kQsaSsdBlockTokens;
     const int heads = static_cast<int>(layout.heads);
@@ -46,12 +47,12 @@ __global__ void __launch_bounds__(256)
 
 } // namespace
 
-void launch_gather_bf16(const unsigned char* const* sources, int blocks,
+void launch_gather_bf16(const unsigned char* const* sources, int first_block, int blocks,
                         QsaSsdRecordLayout layout,
                         void* k, void* v, cudaStream_t stream) {
     if (blocks == 0) { return; }
     gather_bf16_kernel<<<blocks, 256, 0, stream>>>(
-        reinterpret_cast<const unsigned char* const*>(sources), blocks, layout,
+        reinterpret_cast<const unsigned char* const*>(sources), first_block, blocks, layout,
         static_cast<unsigned char*>(k), static_cast<unsigned char*>(v));
     CUDA_CHECK(cudaGetLastError());
 }

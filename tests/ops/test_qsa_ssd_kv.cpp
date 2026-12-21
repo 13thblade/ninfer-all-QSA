@@ -350,8 +350,11 @@ void check_gpu_gather() {
         }
     } guard{directory};
 
-    constexpr int tokens = 192;
-    DeviceBuffer identity = upload(std::vector<int>{0, 1, 2});
+    constexpr int tokens = 32832; // 67,368,960 bytes: one block past the 64 MiB read slot
+    const int pages = (tokens + 63) / 64;
+    std::vector<int> identity_host(pages);
+    std::iota(identity_host.begin(), identity_host.end(), 0);
+    DeviceBuffer identity = upload(identity_host);
     DeviceBuffer pool_memory(2 * 4 * 2 * 256 * sizeof(std::uint16_t));
     PagedKVLayerView pool{};
     pool.k_pages = Tensor(pool_memory.p, DType::BF16, {256, 4, 2, 1});
@@ -364,30 +367,30 @@ void check_gpu_gather() {
     config.layers = 2;
     config.capacity = tokens;
     config.host_resident_positions = 128;
-    config.pages = 3;
+    config.pages = pages;
     config.heads = 2;
     config.block_budget = 4;
     config.max_tokens = 1;
     config.directory = directory.string();
-    config.identity = Tensor(identity.p, DType::I32, {3});
+    config.identity = Tensor(identity.p, DType::I32, {pages});
     config.pool_template = pool;
     std::uint64_t staging_bytes = 0;
     (void)QsaSsdTier::pinned_bytes(config, &staging_bytes);
-    require(staging_bytes == 2 * ((64ULL << 20) + 48 * sizeof(void*)),
+    require(staging_bytes == 2 * ((64ULL << 20) + pages * 16 * sizeof(void*)),
             "pinned byte budget does not include the bounded gather read slots");
     QsaSsdTier tier(config, {QsaSsdTier::LayerInit{0, 1, pool}});
 
-    DeviceBuffer destination_k(3 * 64 * 2 * 256 * sizeof(std::uint16_t));
+    DeviceBuffer destination_k(pages * 64 * 2 * 256 * sizeof(std::uint16_t));
     DeviceBuffer destination_v(destination_k.bytes);
     PagedKVLayerView destination{};
-    destination.k_pages = Tensor(destination_k.p, DType::BF16, {256, 64, 2, 3});
-    destination.v_pages = Tensor(destination_v.p, DType::BF16, {256, 64, 2, 3});
+    destination.k_pages = Tensor(destination_k.p, DType::BF16, {256, 64, 2, pages});
+    destination.v_pages = Tensor(destination_v.p, DType::BF16, {256, 64, 2, pages});
     std::vector<int> positions(tokens);
     std::iota(positions.begin(), positions.end(), 0);
     DeviceBuffer position_device = upload(positions);
     const Tensor position_tensor(position_device.p, DType::I32, {tokens});
 
-    for (int call = 0; call < 4; ++call) {
+    for (int call = 0; call < 2; ++call) {
         const int changed = call == 0 ? tokens : 4;
         std::vector<unsigned char> k(tokens * 2 * 256 * sizeof(std::uint16_t), 0), v(k.size(), 0);
         for (int t = 0; t < changed; ++t) {
@@ -417,9 +420,13 @@ void check_gpu_gather() {
                     const std::size_t at = (static_cast<std::size_t>(h + 2 * t) * 256 + d) * 2;
                     const std::size_t dst =
                         (static_cast<std::size_t>(t / 64 * 2 + h) * 64 * 256 + (t % 64) * 256 + d) * 2;
-                    require(actual_k[dst] == k[at] && actual_k[dst + 1] == k[at + 1] &&
-                                actual_v[dst] == v[at] && actual_v[dst + 1] == v[at + 1],
-                            "GPU gather bytes differ from the CPU oracle");
+                    if (actual_k[dst] != k[at] || actual_k[dst + 1] != k[at + 1] ||
+                        actual_v[dst] != v[at] || actual_v[dst + 1] != v[at + 1]) {
+                        std::cerr << "gather mismatch t=" << t << " h=" << h << " d=" << d
+                                  << " actual=" << int(actual_k[dst]) << "," << int(actual_k[dst + 1])
+                                  << " expected=" << int(k[at]) << "," << int(k[at + 1]) << '\n';
+                        throw std::runtime_error("GPU gather bytes differ from the CPU oracle");
+                    }
                 }
             }
         }

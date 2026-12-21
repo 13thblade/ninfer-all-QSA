@@ -38,7 +38,7 @@ void launch_append_bf16(const void* k, const void* v, const void* positions, int
                         QsaSsdHotMap map, QsaSsdRecordLayout layout, unsigned char* hot_base,
                         const std::int32_t* reserved, int reserved_count, cudaStream_t stream);
 
-void launch_gather_bf16(const unsigned char* const* sources, int blocks,
+void launch_gather_bf16(const unsigned char* const* sources, int first_block, int blocks,
                         QsaSsdRecordLayout layout,
                         void* k, void* v, cudaStream_t stream);
 

@@ -602,12 +602,14 @@ struct QsaSsdTier::Impl {
         std::uint32_t lane = 0;
         std::uint32_t layer = 0;
         std::uint32_t first_position = 0;
+        std::uint32_t block_begin = 0;
         std::exception_ptr error;
     };
     struct HistoryRequest {
         std::uint32_t lane = 0;
         std::uint32_t layer = 0;
         std::uint32_t first_position = 0;
+        std::uint32_t block_begin = 0;
     };
     std::array<std::unique_ptr<GatherSlot>, 2> gather_slots;
     std::size_t gather_next = 0;
@@ -1277,13 +1279,15 @@ struct QsaSsdTier::Impl {
     // scatter into the pinned staging layer.
     // ------------------------------------------------------------------------------------
     void prepare_history(GatherSlot& slot, std::uint32_t lane, std::uint32_t layer,
-                         std::uint32_t first_position) {
+                         std::uint32_t first_position, std::uint32_t block_begin) {
         Layer& L = layer_at(lane, layer);
         slot.pinned_layer = &L;
         const std::uint64_t record_bytes = L.layout.record_bytes;
         const std::uint32_t used_blocks =
             (first_position + kQsaSsdBlockTokens - 1) / kQsaSsdBlockTokens;
-        const std::uint32_t limit = std::min(used_blocks, blocks);
+        const std::uint32_t chunk_blocks = std::max<std::uint32_t>(
+            1, kPrefillBufferBytes / record_bytes);
+        const std::uint32_t limit = std::min({used_blocks, block_begin + chunk_blocks, blocks});
         int frontier = -1;
         std::unique_lock<std::mutex> lock(L.mutex);
         wait_kernel(L);
@@ -1308,7 +1312,7 @@ struct QsaSsdTier::Impl {
         } host_io_guard{L, lock};
         {
             frontier = load_acquire(&L.map.control[kQsaSsdFrontierBlock]);
-            for (std::uint32_t b = 0; b < limit; ++b) {
+            for (std::uint32_t b = block_begin; b < limit; ++b) {
                 const int hot_slot = load_acquire(&L.map.table[b]);
                 if (hot_slot >= 0) {
                     store_release_u(&L.map.slot_visited[hot_slot], 1u);
@@ -1320,7 +1324,7 @@ struct QsaSsdTier::Impl {
         }
         lock.unlock();
         // The layer pin keeps every snapshotted hot slot resident until the GPU gather retires.
-        for (std::uint32_t b = 0; b < limit; ++b) {
+        for (std::uint32_t b = block_begin; b < limit; ++b) {
             if (slot.sources[b] == nullptr && static_cast<int>(b) >= frontier) {
                 throw std::runtime_error("QSA SSD prefill history block " + std::to_string(b) +
                                          " is neither in the hot pool nor written to its file");
@@ -1328,7 +1332,7 @@ struct QsaSsdTier::Impl {
         }
         int hits = 0;
         int reads = 0;
-        for (std::uint32_t b = 0; b < limit; ++b) {
+        for (std::uint32_t b = block_begin; b < limit; ++b) {
             if (slot.sources[b] != nullptr) { ++hits; }
         }
         // Missing blocks: coalesce consecutive runs up to kPrefillMaxRunBytes, fill the aligned
@@ -1379,7 +1383,7 @@ struct QsaSsdTier::Impl {
             reads_group.clear();
             cursor = 0;
         };
-        for (std::uint32_t b = 0; b < limit;) {
+        for (std::uint32_t b = block_begin; b < limit;) {
             if (slot.sources[b] != nullptr) {
                 ++b;
                 continue;
@@ -1423,28 +1427,28 @@ struct QsaSsdTier::Impl {
         std::lock_guard<std::mutex> lock(gather_mutex);
         for (const auto& slot : gather_slots) {
             if (slot->state != GatherState::Empty && slot->lane == lane && slot->layer == layer &&
-                slot->first_position == first_position) {
+                slot->first_position == first_position && slot->block_begin == 0) {
                 return;
             }
         }
         for (const HistoryRequest& request : gather_requests) {
             if (request.lane == lane && request.layer == layer &&
-                request.first_position == first_position) {
+                request.first_position == first_position && request.block_begin == 0) {
                 return;
             }
         }
-        gather_requests.push_back(HistoryRequest{lane, layer, first_position});
+        gather_requests.push_back(HistoryRequest{lane, layer, first_position, 0});
         gather_cv.notify_one();
     }
 
     GatherSlot& await_history(std::uint32_t lane, std::uint32_t layer,
-                              std::uint32_t first_position) {
+                              std::uint32_t first_position, std::uint32_t block_begin) {
         std::unique_lock<std::mutex> lock(gather_mutex);
         const auto matching = [&] {
             for (std::size_t i = 0; i < gather_slots.size(); ++i) {
                 GatherSlot& slot = *gather_slots[i];
                 if (slot.state != GatherState::Empty && slot.lane == lane && slot.layer == layer &&
-                    slot.first_position == first_position) {
+                    slot.first_position == first_position && slot.block_begin == block_begin) {
                     return static_cast<int>(i);
                 }
             }
@@ -1452,7 +1456,7 @@ struct QsaSsdTier::Impl {
         };
         int index = matching();
         if (index < 0) {
-            gather_requests.push_back(HistoryRequest{lane, layer, first_position});
+            gather_requests.push_back(HistoryRequest{lane, layer, first_position, block_begin});
             gather_cv.notify_one();
         }
         gather_cv.wait(lock, [&] {
@@ -1469,19 +1473,25 @@ struct QsaSsdTier::Impl {
 
     void gather_history(std::uint32_t lane, std::uint32_t layer, std::uint32_t first_position,
                         const PagedKVLayerView& destination, cudaStream_t stream) {
-        GatherSlot& slot = await_history(lane, layer, first_position);
         Layer& L = layer_at(lane, layer);
         const std::uint32_t limit = std::min(
             (first_position + kQsaSsdBlockTokens - 1) / kQsaSsdBlockTokens, blocks);
-        qsa_ssd_detail::launch_gather_bf16(slot.sources, static_cast<int>(limit), L.layout,
-                                           destination.k_pages.data, destination.v_pages.data,
-                                           stream);
-        CUDA_CHECK(cudaEventRecord(slot.event, stream));
-        {
-            std::lock_guard<std::mutex> lock(gather_mutex);
-            slot.state = GatherState::Gathering;
+        const std::uint32_t chunk_blocks = std::max<std::uint32_t>(
+            1, kPrefillBufferBytes / L.layout.record_bytes);
+        for (std::uint32_t begin = 0; begin < limit; begin += chunk_blocks) {
+            GatherSlot& slot = await_history(lane, layer, first_position, begin);
+            const std::uint32_t count = std::min(chunk_blocks, limit - begin);
+            qsa_ssd_detail::launch_gather_bf16(slot.sources + begin, begin,
+                                               static_cast<int>(count), L.layout,
+                                               destination.k_pages.data,
+                                               destination.v_pages.data, stream);
+            CUDA_CHECK(cudaEventRecord(slot.event, stream));
+            {
+                std::lock_guard<std::mutex> lock(gather_mutex);
+                slot.state = GatherState::Gathering;
+            }
+            gather_cv.notify_all();
         }
-        gather_cv.notify_all();
     }
 
     void gather_main() {
@@ -1514,10 +1524,12 @@ struct QsaSsdTier::Impl {
                 slot.lane = request.lane;
                 slot.layer = request.layer;
                 slot.first_position = request.first_position;
+                slot.block_begin = request.block_begin;
                 slot.state = GatherState::Preparing;
             }
             try {
-                prepare_history(slot, request.lane, request.layer, request.first_position);
+                prepare_history(slot, request.lane, request.layer, request.first_position,
+                                request.block_begin);
                 std::lock_guard<std::mutex> lock(gather_mutex);
                 slot.state = GatherState::Ready;
             } catch (...) {
