@@ -119,7 +119,8 @@ public:
         std::uint64_t prefetch_hits     = 0; // selected blocks already resident
         std::uint64_t flushed_blocks    = 0; // records written to the SSD files
         std::uint64_t evictions         = 0;
-        std::uint64_t prefetch_ns       = 0;
+        std::uint64_t prefetch_ns       = 0; // worker claim, I/O and publication time
+        std::uint64_t prefetch_wait_ns  = 0; // exposed wait on the execution thread
     };
 
     // Host bytes the tier pins: hot pools, maps, staging and mailboxes. Throws on unsupported

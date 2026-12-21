@@ -1701,7 +1701,22 @@ void QsaSsdTier::wait_prefetch(std::uint32_t lane, std::uint32_t layer) {
     const int index = L.pending_slot;
     if (index < 0) { return; }
     RequestSlot* slot = im.slot_at(index);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    const bool exposed_wait = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != 3u;
+    const auto wait_started = std::chrono::steady_clock::now();
+    struct WaitStats {
+        Impl& impl;
+        bool active;
+        std::chrono::steady_clock::time_point started;
+        ~WaitStats() {
+            if (!active) { return; }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count();
+            std::lock_guard<std::mutex> lock(impl.stats_mutex);
+            impl.stats.prefetch_wait_ns += static_cast<std::uint64_t>(elapsed);
+        }
+    } wait_stats{im, exposed_wait, wait_started};
+    const auto deadline = wait_started + std::chrono::seconds(120);
     for (;;) {
         if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 3u) { break; }
         if (std::chrono::steady_clock::now() > deadline) {

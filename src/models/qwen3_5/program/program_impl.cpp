@@ -1404,13 +1404,15 @@ ProgramImpl::~ProgramImpl() noexcept {
             const ops::QsaSsdTier::Stats s = qsa_ssd_tier->stats();
             std::fprintf(stderr,
                          "qsa-ssd | prefetch requests %llu blocks %llu hits %llu | "
-                         "flushed %llu | evictions %llu | prefetch %.2f ms\n",
+                         "flushed %llu | evictions %llu | prefetch worker %.2f ms | "
+                         "wait %.2f ms\n",
                          static_cast<unsigned long long>(s.prefetch_requests),
                          static_cast<unsigned long long>(s.prefetch_blocks),
                          static_cast<unsigned long long>(s.prefetch_hits),
                          static_cast<unsigned long long>(s.flushed_blocks),
                          static_cast<unsigned long long>(s.evictions),
-                         static_cast<double>(s.prefetch_ns) / 1e6);
+                         static_cast<double>(s.prefetch_ns) / 1e6,
+                         static_cast<double>(s.prefetch_wait_ns) / 1e6);
         } catch (...) {}
     }
 }
