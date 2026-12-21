@@ -2318,11 +2318,9 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                         qsa_stream->staged_lane  = -1;
                         qsa_stream->staged_layer = -1;
                     }
-                    const bool stage_stale =
-                        qsa_stream->staged_lane != static_cast<std::int32_t>(lane) ||
-                        qsa_stream->staged_layer != full_attention_index ||
-                        qsa_stream->staged_end < static_cast<std::uint32_t>(first_host) ||
-                        qsa_stream->staged_generation != qsa_stream->lane_generation[lane];
+                    const bool stage_stale = qsa_stream_stage_stale(
+                        *qsa_stream, lane, full_attention_index,
+                        static_cast<std::uint32_t>(first_host));
                     if (stage_stale) {
                         ssd->load_history(lane, ssd_layer_index,
                                           static_cast<std::uint32_t>(first_host));
@@ -2414,11 +2412,9 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                 // stage(): one shared staging layer, filled from this (lane, layer)'s host
                 // copy. A change of lane, layer or lane tenure (or a frontier beyond what is
                 // staged) invalidates the cache, as qwen4_exp's kv_staged does.
-                const bool stage_stale =
-                    qsa_stream->staged_lane != static_cast<std::int32_t>(lane) ||
-                    qsa_stream->staged_layer != full_attention_index ||
-                    qsa_stream->staged_end < static_cast<std::uint32_t>(first_host) ||
-                    qsa_stream->staged_generation != qsa_stream->lane_generation[lane];
+                const bool stage_stale = qsa_stream_stage_stale(
+                    *qsa_stream, lane, full_attention_index,
+                    static_cast<std::uint32_t>(first_host));
                 if (stage_stale) {
                     const std::uint32_t used =
                         (static_cast<std::uint32_t>(first_host) + kPagedKVPageSize - 1U) /

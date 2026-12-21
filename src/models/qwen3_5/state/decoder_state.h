@@ -149,6 +149,14 @@ struct QsaStreamState {
     std::uint64_t ssd_bytes     = 0;
 };
 
+[[nodiscard]] inline bool qsa_stream_stage_stale(const QsaStreamState& stream, std::uint32_t lane,
+                                                 std::int32_t layer,
+                                                 std::uint32_t first_position) noexcept {
+    return stream.staged_lane != static_cast<std::int32_t>(lane) ||
+           stream.staged_layer != layer || stream.staged_end < first_position ||
+           stream.staged_generation != stream.lane_generation[lane];
+}
+
 struct DecoderStateSpec {
     std::uint32_t full_attention_layers     = 0;
     std::uint32_t mtp_layers                = 0;

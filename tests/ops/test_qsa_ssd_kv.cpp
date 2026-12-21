@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -18,7 +19,11 @@
 namespace {
 
 using ninfer::DeviceBuffer;
+using ninfer::DType;
+using ninfer::KvCacheStorage;
+using ninfer::PagedKVLayerView;
 using ninfer::PinnedHostBuffer;
+using ninfer::Tensor;
 using ninfer::ops::QsaSsdHotMap;
 using ninfer::ops::QsaSsdRecordLayout;
 using namespace ninfer::ops;
@@ -287,32 +292,119 @@ struct AppendFixture {
 
 void check_append(int tokens, bool wide) {
     try {
-    AppendFixture fixture(tokens + 8);
-    std::mt19937 random(static_cast<unsigned int>(tokens * 31 + wide));
-    std::vector<int> positions(tokens);
-    std::iota(positions.begin(), positions.end(), 0);
-    const std::size_t bytes = static_cast<std::size_t>(tokens) * 2 * 256 * 2;
-    std::vector<unsigned char> k(bytes), v(bytes);
-    for (std::size_t i = 0; i < bytes; ++i) {
-        k[i] = static_cast<unsigned char>(random());
-        v[i] = static_cast<unsigned char>(random());
-    }
-    fixture.run(positions, k, v, wide);
-    const int rewrite_tokens = std::min(12, tokens);
-    positions.resize(rewrite_tokens);
-    std::iota(positions.begin(), positions.end(), tokens - rewrite_tokens / 2);
-    for (std::size_t i = 0; i < bytes; ++i) {
-        k[i] = static_cast<unsigned char>(random());
-        v[i] = static_cast<unsigned char>(random());
-    }
-    k.resize(static_cast<std::size_t>(rewrite_tokens) * 2 * 256 * 2);
-    v.resize(k.size());
-    fixture.run(positions, k, v, wide);
+        AppendFixture fixture(tokens + 8);
+        std::mt19937 random(static_cast<unsigned int>(tokens * 31 + wide));
+        std::vector<int> positions(tokens);
+        std::iota(positions.begin(), positions.end(), 0);
+        const std::size_t bytes = static_cast<std::size_t>(tokens) * 2 * 256 * 2;
+        std::vector<unsigned char> k(bytes), v(bytes);
+        for (std::size_t i = 0; i < bytes; ++i) {
+            k[i] = static_cast<unsigned char>(random());
+            v[i] = static_cast<unsigned char>(random());
+        }
+        fixture.run(positions, k, v, wide);
+        const int rewrite_tokens = std::min(12, tokens);
+        positions.resize(rewrite_tokens);
+        std::iota(positions.begin(), positions.end(), tokens - rewrite_tokens / 2);
+        for (std::size_t i = 0; i < bytes; ++i) {
+            k[i] = static_cast<unsigned char>(random());
+            v[i] = static_cast<unsigned char>(random());
+        }
+        k.resize(static_cast<std::size_t>(rewrite_tokens) * 2 * 256 * 2);
+        v.resize(k.size());
+        fixture.run(positions, k, v, wide);
     } catch (const std::exception&) {
         std::cerr << "append case tokens=" << tokens << " wide=" << wide << '\n';
         throw;
     }
 }
+
+#if defined(__linux__)
+void check_double_staging() {
+    const std::filesystem::path directory =
+        std::filesystem::path("/var/tmp") /
+        ("ninfer_qsa_double_staging_" + std::to_string(std::random_device{}()));
+    struct DirectoryGuard {
+        std::filesystem::path path;
+        ~DirectoryGuard() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } guard{directory};
+
+    DeviceBuffer identity = upload(std::vector<int>{0});
+    DeviceBuffer pool_memory(2 * 4 * 2 * 256 * sizeof(std::uint16_t));
+    PagedKVLayerView pool{};
+    pool.k_pages = Tensor(pool_memory.p, DType::BF16, {256, 4, 2, 1});
+    pool.v_pages = Tensor(pool_memory.p, DType::BF16, {256, 4, 2, 1});
+    pool.head_dim = 256;
+    pool.num_kv_heads = 2;
+    pool.storage = KvCacheStorage::BFloat16;
+    QsaSsdTier::Config config;
+    config.lanes = 1;
+    config.layers = 2;
+    config.capacity = 64;
+    config.host_resident_positions = 128;
+    config.pages = 1;
+    config.heads = 2;
+    config.block_budget = 4;
+    config.max_tokens = 1;
+    config.directory = directory.string();
+    config.identity = Tensor(identity.p, DType::I32, {1});
+    config.pool_template = pool;
+    std::uint64_t staging_bytes = 0;
+    (void)QsaSsdTier::pinned_bytes(config, &staging_bytes);
+    require(staging_bytes == 2 * 256 * 64 * 2 * 2 * sizeof(std::uint16_t),
+            "pinned byte budget does not include both staging buffers");
+    QsaSsdTier tier(config, {QsaSsdTier::LayerInit{0, 1, pool}});
+
+    std::vector<unsigned char> k(4 * 2 * 256 * sizeof(std::uint16_t)), v(k.size());
+    for (std::size_t i = 0; i < k.size(); ++i) {
+        k[i] = static_cast<unsigned char>(i * 17 + 3);
+        v[i] = static_cast<unsigned char>(i * 29 + 7);
+    }
+    DeviceBuffer k_device = upload(k);
+    DeviceBuffer v_device = upload(v);
+    DeviceBuffer positions = upload(std::vector<int>{0, 1, 2, 3});
+    const Tensor k_tensor(k_device.p, DType::BF16, {256, 2, 4});
+    const Tensor v_tensor(v_device.p, DType::BF16, {256, 2, 4});
+    const Tensor position_tensor(positions.p, DType::I32, {4});
+    tier.append(k_tensor, v_tensor, position_tensor, 0, 1, nullptr, true);
+
+    std::vector<void*> buffers;
+    std::vector<DeviceBuffer> copies;
+    for (int call = 0; call < 4; ++call) {
+        tier.load_history(0, 1, 4);
+        const PagedKVLayerView& staged = tier.staging_view(0);
+        buffers.push_back(staged.k_pages.data);
+        for (int plane = 0; plane < 2; ++plane) {
+            const auto* bytes = static_cast<const unsigned char*>(plane == 0 ? staged.k_pages.data
+                                                                            : staged.v_pages.data);
+            const auto* source = plane == 0 ? k.data() : v.data();
+            for (int h = 0; h < 2; ++h) {
+                for (int t = 0; t < 4; ++t) {
+                    const std::size_t src = static_cast<std::size_t>(h + 2 * t) * 512;
+                    const std::size_t dst = static_cast<std::size_t>(h * 64 + t) * 512;
+                    require(std::memcmp(bytes + dst, source + src, 512) == 0,
+                            "staging contents differ after buffer reuse");
+                }
+            }
+        }
+        copies.emplace_back(staged.k_pages.bytes());
+        CUDA_CHECK(cudaMemcpyAsync(copies.back().p, staged.k_pages.data, copies.back().bytes,
+                                   cudaMemcpyHostToDevice, nullptr));
+        tier.staging_copy_issued(0, nullptr);
+        if (call == 1) {
+            require(buffers[1] != buffers[0], "second load did not select the other buffer");
+        }
+        if (call >= 2) {
+            require(buffers[call] == buffers[call - 2],
+                    "third/fourth load did not alternate back to the retired buffer");
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+}
+#endif
 
 int run() {
     for (const auto& args : std::array<std::array<int, 3>, 4>{{{{1, 7, 16}}, {{4, 13, 20}},
@@ -325,7 +417,10 @@ int run() {
     }
     check_append(68, false);
     check_append(16, true);
-    std::cout << "QSA SSD collect and append CPU oracles PASS\n";
+#if defined(__linux__)
+    check_double_staging();
+#endif
+    std::cout << "QSA SSD collect, append and double-staging checks PASS\n";
     return 0;
 }
 

@@ -4,6 +4,7 @@
 // tests/ops/test_kv_stream.cpp.
 
 #include "models/qwen3_5/program/stream_fallback.h"
+#include "models/qwen3_5/state/decoder_state.h"
 
 #include <array>
 #include <cstdint>
@@ -11,6 +12,7 @@
 
 namespace {
 
+using ninfer::models::qwen3_5::qsa_stream_stage_stale;
 using ninfer::models::qwen3_5::detail::fold_qsa_stream_lane;
 using ninfer::models::qwen3_5::detail::kQsaStreamOverflowDraftOnly;
 using ninfer::models::qwen3_5::detail::kQsaStreamOverflowUnsafe;
@@ -69,6 +71,25 @@ int main() {
     failures += check(qsa_stream_worst_code(0, kQsaStreamOverflowDraftOnly) ==
                           kQsaStreamOverflowDraftOnly,
                       "a lane keeps the worst overflow code of its layers");
+
+    ninfer::models::qwen3_5::QsaStreamState staged;
+    staged.lane_generation.assign(2, 7);
+    staged.staged_lane = 0;
+    staged.staged_layer = 2;
+    staged.staged_end = 1024;
+    staged.staged_generation = 7;
+    failures += check(!qsa_stream_stage_stale(staged, 0, 2, 512) &&
+                          !qsa_stream_stage_stale(staged, 0, 2, 1024),
+                      "covered staging history is reusable");
+    failures += check(qsa_stream_stage_stale(staged, 0, 2, 1025),
+                      "staging cannot cover a later history frontier");
+    failures += check(qsa_stream_stage_stale(staged, 0, 1, 512),
+                      "another layer invalidates staging");
+    failures += check(qsa_stream_stage_stale(staged, 1, 2, 512),
+                      "another lane invalidates staging");
+    staged.staged_generation = 6;
+    failures += check(qsa_stream_stage_stale(staged, 0, 2, 512),
+                      "another lane tenure invalidates staging");
 
     if (failures != 0) { std::cerr << failures << " check(s) failed\n"; }
     return failures != 0 ? 1 : 0;
