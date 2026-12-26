@@ -4,6 +4,7 @@
 #include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/option_layers.h"
+#include "product/qsa_top_blocks_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
 #include "product/post_thinking_options.h"
@@ -20,6 +21,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -379,6 +381,17 @@ std::string serve_usage_text(const char* argv0) {
            "  --rope-scaling-original-context N\n"
            "                                the interpolation threshold (default: the\n"
            "                                model's native window)\n"
+           "  --qwen38-27b-qsa              Qwen3.8-27B: run the QSA sparse attention branch\n"
+           "                                of every full-attention layer; needs the\n"
+           "                                artifact's block indexer, one device and no\n"
+           "                                tensor parallelism; works with the model's own\n"
+           "                                MTP drafts\n"
+           "  --qsa-prefill                 Qwen3.8-27B with --qwen38-27b-qsa: run prefill\n"
+           "                                on the QSA sparse branch too (default: prefill\n"
+           "                                stays dense). Either branch reads the staged\n"
+           "                                layer, never the --kv-resident decode pool.\n"
+           "                                Overrides NINFER_QSA_DENSE_PREFILL\n" +
+           std::string(product::kQsaTopBlocksHelp) +
            "  --wddm-evictable-budget       Windows builds: budget against dedicated\n"
            "                                memory, committing arenas at startup\n"
            "\n"
@@ -438,12 +451,20 @@ std::string serve_usage_text(const char* argv0) {
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
            "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
            "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,\n"
            "                                Muse Glimmer and Mistral 5 Nano\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
+=======
+           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
+           "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
+           "                                Inkling 2 (its default)\n" +
+           std::string(product::kKvResidentHelp) + std::string(product::kHostKvResidentHelp) +
+           std::string(product::kLoopKvHelp) +
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
            std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
@@ -730,8 +751,14 @@ std::string serve_usage_text(const char* argv0) {
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
            "                                requests, each up to SIZE (512K, 20M; at most\n"
            "                                256M); default 0 refuses every URL\n"
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
            "  --media-live-mib N            all live prepared media payloads, and so one\n"
            "                                request's (default 2048)\n"
+=======
+           "  --media-live-mib N            all live prepared media payloads (default 12288;\n"
+           "                                sized to a 1M-context equivalent, and it is an\n"
+           "                                accounting ceiling, not a startup reservation)\n"
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
            "  --media-preprocess-threads N  media preprocessing workers (default 0: auto, at\n"
            "                                most 16)\n"
            "\n"
@@ -1586,6 +1613,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
         }
+        if (product::parse_host_kv_resident_option(arg, options.host_kv_resident_positions,
+                                                   [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_kv_ssd_dir_option(arg, options.kv_ssd_dir,
+                                             [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_qsa_top_blocks_option(arg, options.qsa_top_blocks,
+                                                 [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
         if (product::parse_loop_kv_option(arg, options.loop_kv,
                                           [&] { return require_value(arg.c_str()); })) {
             continue;
@@ -1626,6 +1665,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "invariant-attention", [&](bool on) { options.invariant_attention = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "qwen38-27b-qsa",
+                                   [&](bool on) { options.qwen38_27b_qsa = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "qsa-prefill",
+                                   [&](bool on) { options.qsa_prefill = on; })) {
             continue;
         }
         if (arg == "--kv-dtype") {
@@ -2253,6 +2300,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "--use-original-prefix-caching and --use-alt-prefix-caching select different prefix "
             "caching systems");
     }
+    // The streamed tier keeps its own store: a lane's KV lives in pinned host planes and the GDN
+    // state plus the continuation hidden in the sequence's StateImage, so an image carries both
+    // halves. The hybrid cache stays off this tier -- its Host layout describes Device pages that
+    // under --kv-resident are bookkeeping placeholders carrying no KV.
+    // Only an actual streaming window (a positive --kv-resident) selects the QSA streamed store.
+    // "all"/"0" resolve to 0 = every position resident, and an unset/auto value resolves to 0 on
+    // the device-expert graft model: those run the shared hybrid prefix cache (device-resident),
+    // not the streamed tier. Keying this on has_value() wrongly routed "--kv-resident all" into
+    // ContextCacheMode::Qsa, whose admission then aborts every request (no streamed planes).
+    const bool qsa_streamed =
+        options.qwen38_27b_qsa && options.kv_resident_positions.value_or(0U) > 0U;
     // The hybrid prefix cache is the default. What only the checkpoint catalog serves selects the
     // catalog instead: one of its options, several devices, disabled prefix reuse (the hybrid
     // cache cannot be off) or a graft (a direct graft lives in a catalog shared-prefix slot).
@@ -2260,14 +2318,30 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     // rejects the others below.
     const char* catalog_option = legacy_cache_flag;
     if (catalog_option == nullptr && options.devices.size() > 1) { catalog_option = "--devices"; }
-    if (catalog_option == nullptr && !options.allow_prefix_reuse) {
+    if (catalog_option == nullptr && !options.allow_prefix_reuse && !qsa_streamed) {
         catalog_option = "--no-prefix-reuse";
     }
     if (catalog_option == nullptr && !options.grafts.empty()) { catalog_option = "--graft"; }
     options.context_cache.mode =
-        hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
-            ? ContextCacheMode::Hybrid
-            : ContextCacheMode::Legacy;
+        qsa_streamed
+            ? ContextCacheMode::Qsa
+            : (hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
+                   ? ContextCacheMode::Hybrid
+                   : ContextCacheMode::Legacy);
+    // QSA runs on the hybrid prefix cache only: a QSA session's KV lives in the streamed store and
+    // its prefix entries carry the sparse indexer's state, which the checkpoint catalog has no
+    // candidate to rebuild. Refuse the combination rather than cache nothing and answer slowly.
+    if (options.qwen38_27b_qsa && original_cache_selected) {
+        throw product::OptionConflict(
+            {"qwen38-27b-qsa", "use-original-prefix-caching"},
+            "--qwen38-27b-qsa runs the hybrid prefix cache and cannot be combined with "
+            "--use-original-prefix-caching");
+    }
+    if (options.qsa_prefill && !options.qwen38_27b_qsa) {
+        throw product::OptionConflict(
+            {"qsa-prefill", "qwen38-27b-qsa"},
+            "--qsa-prefill requires --qwen38-27b-qsa (only that branch has a QSA prefill route)");
+    }
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
         // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
@@ -2301,13 +2375,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         // which the catalog's options configure; the server refuses it for the other families
         // once it knows the artifact's.
         options.hybrid_cache_flag  = hybrid_option_flag;
+        // catalog_option is null on the QSA streamed tier (qsa_streamed suppresses every
+        // catalog reason) and on a default Legacy run. std::string has no null assignment, so
+        // leave it empty; refuse_family_options rejects the flag for those families anyway.
         options.catalog_cache_flag =
-            original_cache_selected ? "--use-original-prefix-caching" : catalog_option;
+            original_cache_selected ? "--use-original-prefix-caching"
+                                    : (catalog_option != nullptr ? catalog_option : "");
     } else if (hybrid_option_flag != nullptr) {
+        const std::string catalog = original_cache_selected
+                                        ? std::string("--use-original-prefix-caching")
+                                        : (catalog_option != nullptr ? std::string(catalog_option)
+                                                                     : std::string("the default"));
         throw std::invalid_argument(
             std::string(hybrid_option_flag) + " configures the hybrid prefix cache, and " +
-            (original_cache_selected ? "--use-original-prefix-caching" : catalog_option) +
-            " selects the checkpoint catalog");
+            catalog + " selects the checkpoint catalog");
     }
     if (std::filesystem::path& file = options.context_cache.hybrid.persistent_file;
         !file.empty()) {

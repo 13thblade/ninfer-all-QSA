@@ -33,7 +33,7 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
     card.set_mtp_attention_window(state.execution.mtp_attention_window);
     configure_text_card(card, state.execution, state.sampling, state.draft_sampling,
                         state.state_source_slot, state.state_destination_slot,
-                        state.mtp_proposal_extent);
+                        state.mtp_proposal_extent, state.lane);
 
     // The bridge runs at the position before the anchor's: proposal i takes the target's key for
     // position + i + 2.
@@ -97,7 +97,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                                    state.execution.device.stream));
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
-                         {}, state.execution.linear_attention, state.execution.io,
+                         state.qsa_kv, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache, &state.mtp_cache);
         card.set_stage_runtime(state.execution.stages);
@@ -105,6 +105,11 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
         card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
+        card.set_qsa_indexer(state.execution.qsa_indexer);
+        // --qwen38-27b-qsa: the sparse branch's per-row lane and KV view bindings;
+        // empty without the flag.
+        card.set_sequence_lanes(state.sequence_lanes);
+        card.set_qsa_kv_views(state.qsa_kv_views);
         card.set_mtp_attention_window(state.execution.mtp_attention_window);
         Tensor anchors            = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers          = frame.base_frontiers.slice(0, 0, batch_size);
@@ -163,6 +168,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                                      .licensed_counts         = licensed_counts,
                                      .accepted_drafts         = accepted,
                                      .selected_hidden         = selected_hidden,
+                                     .qsa_round_flags         = state.qsa_round_flags,
+                                     .qsa_row_lanes           = state.qsa_row_lanes,
                                      .replay_records          = state.execution.replay_records,
                                      .sampling                = frame.sampling,
                                  },

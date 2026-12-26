@@ -739,7 +739,11 @@ def main(argv=None):
             raise ValueError("dense Qwen4 converts from its safetensors checkpoint: no GGUF "
                              "layout of it exists")
         # Flash-Next's MTP GGUF is read block by block, as its model shard is.
-        block_sources = frozenset(("ternary", "gguf", "ngram") + (("mtp",) if flash_next else ()))
+        # "indexer" is the QSA donor of qsa_graft_recipe.py: its F32 tensors are read
+        # directly, so it must open as a GGUFFile rather than through gguf-py.
+        block_sources = frozenset(
+            ("ternary", "gguf", "ngram", "indexer") + (("mtp",) if flash_next else ())
+        )
         opened = {}
         if "pack" in paths:
             if not flash_next:

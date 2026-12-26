@@ -5,6 +5,7 @@
 #include "models/qwen3_5/program/internal.h"
 
 #include "core/arena.h"
+#include "core/device_buffer.h"
 #include "core/device_snapshot.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
@@ -29,6 +30,7 @@
 #include "models/qwen3_5/program/storage/kv_store.h"
 #include "models/qwen3_5/program/storage/state_store.h"
 #include "models/qwen3_5/program/prefix/hybrid_cache.h"
+#include "models/qwen3_5/program/prefix/qsa_continuation.h"
 #include "models/qwen3_5/program/prefix_identity.h"
 #include "models/qwen3_5/program/shared_slot_release.h"
 #include "models/qwen3_5/program/planning/output_budget.h"
@@ -360,6 +362,25 @@ struct HybridQuoteImpl {
     std::uint32_t cached_prefix_tokens = 0;
     std::uint32_t destination          = 0;
     std::uint64_t destination_epoch    = 0;
+};
+
+// What a QSA admission carries from its quote to its reserve: the plan fields the prefill state
+// needs, and the three-way choice the quote settled on.
+struct QsaQuoteImpl {
+    runtime::RequestPlanSummary summary;
+    ops::SamplingConfig sampling;
+    std::shared_ptr<text::GrammarState> grammar;
+    bool logprobs                             = false;
+    std::vector<TokenId> readout_tokens;
+    std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
+    bool drafting                             = true;
+    std::uint32_t text_kv_page_entitlement    = 0;
+    std::uint32_t backend_kv_page_entitlement = 0;
+    std::shared_ptr<const qwen3_5::VisionControlPlan> vision_control_plan;
+    runtime::PrefillWork root_rebuild_work;
+    std::uint32_t root_rebuild_tail_begin = 0;
+    std::uint32_t destination             = 0;
+    std::uint64_t destination_epoch       = 0;
 };
 
 // A prefill tap whose StateImage is captured but whose snapshot waits for the blocks it anchors
@@ -903,6 +924,68 @@ public:
 
     [[nodiscard]] bool hybrid_prefix_cache() const noexcept { return hybrid_ != nullptr; }
 
+    // ---- QSA streamed-tier reuse (ContextCacheMode::Qsa) --------------------------------------
+    // Upstream qwen4_exp's three ways to resume (qwen4_exp_core.cpp:1648-1700): the lane's live
+    // state, the snapshot at the end of its last prompt, or a stored image. The first two are
+    // StateImage slots the lane keeps across turns -- the counterpart of upstream's Slot.fed and
+    // Slot.snapshot -- so they cost no copy; the image is the fallback for a lane some other
+    // conversation took, and carries the state beside the KV planes.
+    [[nodiscard]] bool qsa_prefix_cache() const noexcept { return qsa_store_ != nullptr; }
+    // The streamed tier itself, with or without a host image store: a lane keeps its live state
+    // and its prompt-end snapshot either way, so this is what selects the terminal settlement and
+    // the admission path.
+    [[nodiscard]] bool qsa_live_continuation() const noexcept {
+        return context_cache.enabled && context_cache.mode == ContextCacheMode::Qsa &&
+               qsa_stream_state.has_value();
+    }
+    [[nodiscard]] QsaAdmissionQuote qsa_quote(const PreparedPromptData& prompt,
+                                              const RequestBasePlan& base,
+                                              runtime::LaneId destination);
+    [[nodiscard]] runtime::ContextTransactionReserveStatus
+    qsa_reserve_materialization(QsaAdmissionQuote&& quote, const PreparedPromptData& prompt,
+                                const std::function<PreparedPromptData()>& take_prompt,
+                                runtime::CancellationFlagView cancellation);
+    // Terminal settlement: writes the lane's images, keeps the live state and the prompt-end
+    // snapshot bound to the lane, and releases everything else. `consistent` is false when the
+    // lane's state may not describe its own frontier, and then nothing is retained.
+    [[nodiscard]] bool qsa_finish_lane(SequenceState& sequence, RequestControl& request,
+                                       std::uint32_t lane, bool consistent) noexcept;
+    void qsa_retire(SequenceState& sequence) noexcept;
+    void qsa_forget(SequenceState& sequence) noexcept;
+    void qsa_retire_handle(SequenceHandle sequence) noexcept;
+    void qsa_forget_handle(SequenceHandle sequence) noexcept;
+    // The full-lane image is written at eviction, not at every turn end: while the lane lives its
+    // state and its pinned planes are the resume source, and copying them aside on each finish
+    // would cost an H2H of the whole window per request. `qsa_write_lane_image` is the one copy;
+    // `qsa_store_lane_image` reads the lane's retained endpoint at the point it is being dropped.
+    void qsa_write_lane_image(std::uint32_t lane, StateImageHandle state, bool whole) noexcept;
+    void qsa_store_lane_image(std::uint32_t lane) noexcept;
+    // The snapshot a turn closure resumes from, taken where the prompt ended (upstream's
+    // `executor.snapshot(s, slot.snapshot)` at qwen4_exp_core.cpp:2219).
+    void qsa_capture_anchor(SequenceState& sequence) noexcept;
+    // Y-lite (issue 2c): save the lane's indexer tail + tail_axes at the anchor capture, and restore
+    // them on a same-lane anchor resume, so the boundary block pools from the prompt's partial keys
+    // instead of the endpoint's stale tail. No-ops when the save buffer is absent or the lane is
+    // out of range.
+    void qsa_save_anchor_tail(std::uint32_t lane) noexcept;
+    void qsa_restore_anchor_tail(std::uint32_t lane) noexcept;
+    // Drops what a lane retains: called when a new tenure starts on it and the resume does not
+    // consume the retained state, so a later conversation can never land a stale image.
+    void qsa_drop_lane_retention(std::uint32_t lane, bool save_image = true) noexcept;
+    // The staging half of a lane release: the next tenant must not read the last one's staged
+    // bytes. Separate from `hybrid_release_lane`, which also clears the prefix record a resumed
+    // lane still needs.
+    void qsa_end_lane_tenure(std::uint32_t lane) noexcept;
+    [[nodiscard]] detail::QsaLaneRetentionView qsa_retention_view(std::uint32_t lane) const;
+    // The sequence a QSA reservation started: the reservation is synchronous, so the engine's
+    // progress step publishes it from here instead of driving a Legacy materialization.
+    [[nodiscard]] std::optional<StartResult> take_qsa_published() noexcept {
+        return std::exchange(qsa_pending_published_, std::nullopt);
+    }
+    // The StateImage host image (conv, recurrent, continuation hidden, and any draft state)
+    // page-rounded: the fixed floor of an image, whatever its key's length.
+    [[nodiscard]] std::uint64_t qsa_state_image_bytes() const;
+
     [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPromptData& prompt,
                                                     const RequestBasePlan& base,
                                                     runtime::LaneId destination, bool may_wait);
@@ -964,6 +1047,12 @@ public:
     const std::uint32_t capacity;
     const std::uint32_t kv_capacity;
     const std::uint32_t max_concurrency;
+    // QSA streamed tier: the pages of 64-token text KV a lane's Device address space covers.
+    // Derived from the stream geometry (plan.stream_slots, the --kv-resident window floored by
+    // the indexer's block budget), zero when streaming is off. The Device text pages are
+    // bookkeeping -- the pinned host planes hold the authority and the dense prefill reads the
+    // shared staging layer -- so a lane reserves this window, not its whole history.
+    const std::uint32_t text_stream_window_pages;
     // Frozen context-cache shape: an engaged host budget has already resolved host_state_slots,
     // host_kv_capacity_bytes and the long-anchor count on the plan this Program was built from.
     const ContextCacheOptions context_cache;
@@ -971,6 +1060,8 @@ public:
     const std::uint32_t shared_prefix_capacity;
     const std::uint32_t prefill_chunk;
     const bool fast_prefill_kernel;
+    // --qsa-prefill: prefill takes the QSA sparse branch; false keeps it dense.
+    const bool qsa_prefill;
     const std::uint32_t draft_window;
     const std::uint32_t lookup_ngram;
     const MtpDraftPolicy mtp_policy;
@@ -1004,6 +1095,8 @@ public:
     // columns they fill.
     const bool gumbel_sampling;
     const std::size_t kv_payload_bytes;
+    // The MTP draft layer's device KV pool alone (part of kv_payload_bytes); zero without MTP.
+    const std::size_t mtp_kv_payload_bytes;
     const std::uint32_t kv_host_pages;
     const std::size_t graph_allowance_bytes;
     // Free device memory CUDA Graph preparation consumed at startup (instantiate, upload and one
@@ -1074,6 +1167,111 @@ public:
     std::optional<dspine::Drafter> dspine_drafter;
     qwen3_5::RoundState io;
     Tensor prefill_hidden;
+    // --qwen38-27b-qsa: each lane's indexer pooled keys and tail, rank 0, one set per
+    // concurrent sequence.
+    std::optional<qwen3_5::QsaIndexerState> qsa_indexer_state;
+    // --qwen38-27b-qsa (issue 2c, Y-lite): the anchor's indexer tail + tail_axes, saved at the
+    // prompt-end capture (qsa_capture_anchor) and restored on a same-lane anchor resume, so the
+    // boundary block (`anchor / compress_ratio`) pools from the prompt's partial keys instead of
+    // the endpoint's stale tail. One flat device buffer, (lane, layer)-strided: each layer's slot
+    // holds `qsa_anchor_tail_bytes` of tail then `qsa_anchor_axes_bytes` of tail_axes. Allocated at
+    // startup next to qsa_indexer_state; unused (null) when the model carries no QSA indexer.
+    std::optional<DeviceBuffer> qsa_anchor_tail_save;
+    std::size_t qsa_anchor_layer_stride = 0;
+    std::size_t qsa_anchor_tail_bytes   = 0;
+    std::size_t qsa_anchor_axes_bytes   = 0;
+    std::uint32_t qsa_anchor_layers     = 0;
+    // --kv-resident: the pinned host KV copies (owned here, one per lane and layer) and the
+    // per-(lane, layer) pool / residency map views. Empty when streaming is off. Per-sequence
+    // host attribution of a released lane's own blocks lives in the prefix index's per-
+    // sequence stream images (the yield handoff), not in these lane buffers: the buffers
+    // stay per lane and the next sequence on a lane reuses them from position zero.
+    std::optional<qwen3_5::QsaStreamState> qsa_stream_state;
+    std::vector<std::unique_ptr<PinnedHostBuffer>> qsa_stream_host;
+    // --hostKV-resident: the SSD tier for layers 1.. (owned here; its worker thread and pinned
+    // buffers are destroyed with it, after the compute streams are drained).
+    std::unique_ptr<ops::QsaSsdTier> qsa_ssd_tier;
+    // A failed terminal reset quarantines the lane until admission retries it successfully.
+    std::array<bool, kMaximumConcurrency> qsa_ssd_reset_pending{};
+    // --kv-resident: one device word per lane, zeroed before each decode round and set by the
+    // resolve kernels to the worst overflow code any of the lane's layers reported. The MTP
+    // acceptance path reads it on the device, before the host synchronization point.
+    std::optional<DeviceBuffer> qsa_stream_round_flags;
+    // The batch rows' lane ids on the device, uploaded at the start of each decode round so the
+    // acceptance path can map a row to its round flag without a host round trip.
+    std::optional<DeviceBuffer> qsa_stream_row_lanes;
+    // Pinned staging for the row->lane upload, so the copy stays asynchronous inside a round.
+    std::optional<PinnedHostBuffer> qsa_stream_row_lanes_host;
+    // --kv-resident: the (lane, layer) stream pool overflow words staged by each decode round.
+    std::optional<PinnedHostBuffer> qsa_stream_overflow_host;
+    // Lanes whose stream pool overflowed in the round just synchronized. A round keeps column 0's
+    // shortlist complete and degrades to accepting column 0 alone instead of aborting the request.
+    std::uint32_t qsa_stream_overflow_mask = 0;
+    // --qwen38-27b-qsa (Legacy cache): the continuation that last wrote each lane's QSA
+    // planes (the indexer state and, under --kv-resident, that lane's pinned KV copy). The
+    // Legacy StateImage carries no QSA region, so a catalogued continuation can resume its
+    // prefix only on the lane that still holds its planes: the engine admits to the lowest
+    // free lane, and a prefill starting at position zero repools the assigned lane from
+    // block zero. `kNoQsaLaneOwner`, which no live slot carries, means none. Under the
+    // hybrid cache the image carries the QSA region and a restore lands it in the
+    // destination lane, so no gate applies there (the tracking stays current anyway).
+    static constexpr std::uint32_t kNoQsaLaneOwner = 0xFFFFFFFFU;
+    std::array<std::uint32_t, kMaximumConcurrency> qsa_lane_owner{};
+    std::array<std::uint64_t, kMaximumConcurrency> qsa_lane_generation{};
+    [[nodiscard]] bool owns_qsa_lane(std::uint32_t lane, std::uint32_t continuation_index,
+                                     std::uint64_t generation) const noexcept {
+        return lane < max_concurrency && qsa_lane_owner[lane] == continuation_index &&
+               qsa_lane_generation[lane] == generation;
+    }
+    [[nodiscard]] bool qsa_cache_carries_indexer_state() const noexcept {
+        return context_cache.enabled && context_cache.mode == ContextCacheMode::Hybrid;
+    }
+    // --qwen38-27b-qsa (streamed tier): what each lane's authoritative KV covers, the pair a
+    // three-way resume compares against (upstream's slot.fed / slot.anchor). Advanced where the KV
+    // frontier advances (commit/trim), started when a sequence takes the lane, cleared when the
+    // lane's tenure ends. `epoch` is lane_epochs[lane], so the next tenant can never read a stale
+    // record. Empty and untouched when the model carries no QSA indexer state.
+    std::vector<detail::LanePrefixRecord> qsa_lane_prefix;
+    // The images a lane's prefix survives in after it is released: the StateImage part
+    // (GDN conv/recurrent, continuation hidden, draft state) followed by the lane's KV planes.
+    // Absent unless --host-cache-mib gave the streamed tier a host budget.
+    std::unique_ptr<detail::QsaContinuationStore> qsa_store_;
+    // Per lane, the two states upstream's Slot keeps (qwen4_exp_core.cpp:573-620): the live state
+    // its last turn ended in and the snapshot at the end of its last prompt. Both are StateImage
+    // slots held outside the catalog, like `stop_holds_`; the lane's draft KV rides along so a
+    // drafting request can resume from either without handing the drafter KV it never wrote.
+    struct QsaLaneRetention {
+        std::optional<StateImageHandle> live;
+        std::optional<StateImageHandle> snapshot;
+        std::optional<KVAddressSpaceHandle> backend;
+        std::uint32_t backend_pages   = 0;
+        // The draft-KV extent a store image must carry, mirroring the native qwen3_5 session
+        // snapshot (session_snapshot.cpp:582,586): the sequence's valid draft KV and the backend
+        // address space's committed frontier are distinct, with the invariant
+        // mtp_kv_valid <= backend_committed_frontier. Captured at turn end (qsa_finish_lane), read
+        // when the lane is evicted and the store image is written (qsa_write_lane_image).
+        std::uint32_t mtp_kv_valid               = 0;
+        std::uint32_t backend_committed_frontier = 0;
+        bool snapshot_drafter_follows = false;
+        // Whether the live state's frontier equals its prefix key. Stored at turn end (where the
+        // sequence still knows both); read when the lane is evicted and the image is written.
+        bool live_whole               = false;
+        std::uint64_t epoch           = 0;
+    };
+    std::array<QsaLaneRetention, kMaximumConcurrency> qsa_lane_retention_{};
+    std::optional<StartResult> qsa_pending_published_;
+    void qsa_begin_lane_prefix(std::uint32_t lane, const PreparedPromptData& prompt,
+                               const SequenceState& sequence);
+    void qsa_note_lane_frontier(const SequenceState& sequence, std::uint32_t frontier);
+    void qsa_clear_lane_prefix(std::uint32_t lane) noexcept;
+    // The lowest lane with no active continuation: the one admission would take next.
+    // `kNoQsaLaneOwner` when every lane is taken.
+    [[nodiscard]] std::uint32_t lowest_free_lane() const noexcept {
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (active_continuations[lane] >= continuation_capacity) { return lane; }
+        }
+        return kNoQsaLaneOwner;
+    }
     std::optional<Tensor> score_hidden;
     Tensor sampling_config;
     // Each lane's MTP proposal sampler; unbound without MTP or --gumbel-sampling.
@@ -1669,6 +1867,10 @@ private:
         std::span<const std::optional<std::uint32_t>> prefix_execution_splits,
         std::span<const std::optional<std::uint32_t>> stop_holds,
         runtime::ExecutionTiming* failed_timing);
+    // S1 (NINFER_DEBUG_REUSE): record the content-three-way inputs and log them. Purely
+    // observational - it derives each lane's held prefix from live SequenceState and never
+    // changes admission. The store (S2+) and the resume decision (S4+) consume the same key.
+    void qsa_trace_admission(const PreparedPromptData& prompt);
     [[nodiscard]] bool valid_sequence(SequenceHandle handle) const noexcept;
     [[nodiscard]] bool valid_continuation(const ContinuationHandle& handle) const noexcept;
     [[nodiscard]] bool valid_shared_prefix(const SharedPrefixHandle& handle) const noexcept;
@@ -2024,6 +2226,12 @@ private:
     decode_dflash_batch(std::span<const std::uint32_t> lanes,
                         std::span<const runtime::RoundBudget> budgets,
                         runtime::ExecutionTiming* failed_timing);
+    // --kv-resident: clears the per-lane device round flags before a decode batch, and reads
+    // back every (lane, layer) overflow word after it for diagnostics and the code-2 refusal.
+    // The in-phase degradation itself happens on the device, before acceptance.
+    void clear_qsa_stream_round_flags(std::span<const std::uint32_t> lanes);
+    void queue_qsa_stream_overflow_fetch();
+    void check_qsa_stream_overflow();
     void resize_sequence_kv_entitlement(SequenceState& sequence, std::uint32_t text_pages,
                                         std::uint32_t backend_pages);
     void bind_sequence_kv(SequenceState& sequence);

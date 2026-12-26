@@ -122,6 +122,16 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         causal_scoring) {
         return;
     }
+    if (qsa_stream_state.has_value()) {
+        // The streamed tier's block content lives in the pinned stream host pages; the dense
+        // Device pages this cache would copy from are bookkeeping placeholders that carry no KV,
+        // so a Host slab built from them restores nothing. Serve refuses the combination before
+        // it reaches here (serve_options.cpp); a caller that builds options by hand gets the same
+        // answer loudly instead of caching empty pages.
+        throw std::logic_error(
+            "the hybrid prefix cache cannot back the streamed tier (qsa store pending); "
+            "run the streamed tier root-only");
+    }
     const DeviceKVPagePool& text_pool = text_kv_pages->physical_pool();
     const KVPageGeometry* backend_geometry =
         backend_kv_pages ? &backend_kv_pages->physical_pool().geometry() : nullptr;
@@ -286,6 +296,14 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     // one returns exactly one page to each pool. Pages this admission must newly take: the fork
     // entitlement beyond the shared full blocks, plus one per block or tail restored from Host.
     const auto fits = [&](const pc::MatchCandidate* candidate, std::span<const pc::NodeRef> path) {
+        // --qwen38-27b-qsa: a snapshot's QSA indexer state is captured out of the shared device
+        // planes, which the next call repools, so the Host replica is its only restorable copy.
+        // A snapshot without one cannot resume: a shallower candidate or the root takes its
+        // place instead of scoring the history with the live sequence's blocks.
+        if (candidate != nullptr && qsa_indexer_state.has_value() &&
+            index.snapshot(candidate->snapshot).host != pc::CopyState::Resident) {
+            return false;
+        }
         const std::uint32_t frontier = candidate != nullptr ? candidate->frontier : 0U;
         const std::uint32_t restored =
             candidate != nullptr ? candidate->host_only_blocks +
@@ -809,9 +827,22 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
             return false;
         }
     }
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     if (tail != 0 && snapshot.tail_device_copy == pc::CopyState::Filling) { return false; }
     const bool tail_restore  = tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
     const bool image_restore = reuse != 0 && snapshot.device_slot == pc::kNoId;
+=======
+    const bool tail_restore = tail != 0 && snapshot.tail_device_copy != pc::CopyState::Resident;
+    // --qwen38-27b-qsa: a snapshot's QSA state lives in its Host replica (the shared device planes
+    // hold the live sequence's), so a QSA image restores from the Host whenever the replica is
+    // there, even beside a Device slot. An image the restore must take from the Host but that has
+    // no Host replica cannot resume; the admission re-plans toward a shallower source or the root.
+    const bool qsa_host_image = qsa_indexer_state.has_value() &&
+                                snapshot.host == pc::CopyState::Resident;
+    const bool image_restore = reuse != 0 &&
+                               (snapshot.device_slot == pc::kNoId || qsa_host_image);
+    if (image_restore && snapshot.host != pc::CopyState::Resident) { return false; }
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     const bool backend_pool  = backend_kv_pages != nullptr;
     const auto restored = static_cast<std::uint32_t>(host_only.size()) + (tail_restore ? 1U : 0U);
     const std::uint32_t text_need = quote.text_kv_page_entitlement - full + restored;
@@ -851,7 +882,8 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     for (const pc::NodeRef node : host_only) { hybrid_->restore_block(node, destination(kBlock)); }
     if (tail_restore) { hybrid_->restore_tail(quote.snapshot, destination(tail)); }
     if (image_restore) {
-        hybrid_->restore_image(quote.snapshot, state_store->physical_slot(*transaction.state));
+        hybrid_->restore_image(quote.snapshot, state_store->physical_slot(*transaction.state),
+                               lane);
         transaction.state_restored = true;
     }
     hybrid_->submit_restore();
@@ -1401,7 +1433,12 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.tap_frontier = tap.frontier;
         }
         (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
                                                  compute_streams, device.transfer_stream);
+=======
+                                                 device.stream, device.transfer_stream,
+                                                 sequence.lane);
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     }
 }
 
@@ -1717,7 +1754,13 @@ std::span<const cudaEvent_t> ProgramImpl::hybrid_take_restore_layers(std::uint32
 }
 
 void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
-    if (!hybrid_ || lane >= max_concurrency) { return; }
+    if (lane >= max_concurrency) { return; }
+    // Streamed tier: the staging copy is keyed on the lane's tenure, not on the prefix cache, so
+    // this runs whether or not a hybrid cache exists. Then the lane's prefix record and whatever
+    // it retained go with the tenure.
+    qsa_end_lane_tenure(lane);
+    qsa_clear_lane_prefix(lane);
+    if (!hybrid_) { return; }
     HybridLaneState& state = hybrid_lanes_[lane];
     try {
         // The state slot the lane returns may still be a destination of its restore (a lane can
@@ -1841,8 +1884,13 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
                         (void)hybrid_->start_snapshot_host_write(
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
                             published.snapshot, lane_state.superseded_tap, compute_streams,
                             device.transfer_stream);
+=======
+                            published.snapshot, lane_state.superseded_tap, device.stream,
+                            device.transfer_stream, lane);
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
                     } else {
                         state_store->thaw(image);
                     }

@@ -170,8 +170,8 @@ endfunction()
 # Runtime DLL staging for the apps and tests.
 #
 # ninfer / ninfer-serve (and fully-linked test binaries) statically import the
-# FFmpeg runtime DLLs (avutil/avcodec/avformat/swscale/swresample plus their own
-# deps, e.g. z.dll). The vcpkg IMPORTED_LINK_DEPENDENT_LIBRARIES hook
+# FFmpeg + libcurl runtime DLLs (avutil/avcodec/avformat/swscale/swresample/libcurl
+# plus their own deps, e.g. zlib.dll or z.dll). The vcpkg IMPORTED_LINK_DEPENDENT_LIBRARIES hook
 # does not reliably stage them into the output tree, and the Windows loader will not
 # search the vcpkg bin dir when the exe is launched directly -- it only searches the
 # exe's own directory, system dirs, and PATH. An unresolved import aborts the process
@@ -190,7 +190,11 @@ function(ninfer_runtime_dll_list out_var)
   if(WIN32 AND DEFINED FFMPEG_VCPKG_TREE)
     foreach(_ninfer_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
       "swresample-*.dll" "z.dll" "libz.dll" "zlib1.dll" "zlib.dll")
+=======
+      "swresample-*.dll" "libcurl*.dll" "zlib*.dll" "z.dll")
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
       file(GLOB _ninfer_dlls "${FFMPEG_VCPKG_TREE}/bin/${_ninfer_dll_glob}")
       list(APPEND _list ${_ninfer_dlls})
     endforeach()

@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/paged_kv_view.h"
 #include "core/tensor.h"
+#include "ninfer/ops/qsa_budget.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -31,7 +32,7 @@ struct AttentionGate {
  * (dense Qwen4, four), the ratio of q's heads to the cache's, at most 24 query heads in all.
  * `q` is BF16 [256, G K, tokens] (normalised and rotated) for the consecutive positions
  * `first_position` .., read from a device I32 word so that a call captured in a graph replays at
- * whatever position the word holds; `selected` I32 [512, tokens] and `counts` I32 [tokens] are the
+ * whatever position the word holds; `selected` I32 [top_blocks, tokens] (`top_blocks` defaults to 512) and `counts` I32 [tokens] are the
  * indexer's blocks; `cache` is the sequence's paged KV layer of K heads of 256 (every KV head of
  * the layer, or a tensor-parallel share of whole KV heads and their query heads) holding every
  * selected and tail position, its block table covering every position the caller reaches, in any
@@ -56,12 +57,14 @@ struct AttentionGate {
  */
 [[nodiscard]] std::size_t
 sparse_softmax_attention_workspace_bytes(std::int32_t tokens,
-                                         KvCacheStorage storage = KvCacheStorage::BFloat16);
+                                         KvCacheStorage storage = KvCacheStorage::BFloat16,
+                                         std::int32_t top_blocks = kQsaTopBlocksDefault);
 
 void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, const Tensor& selected,
                               const Tensor& counts, const PagedKVLayerView& cache, float scale,
                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                              const AttentionGate& gate = {});
+                              const AttentionGate& gate = {},
+                              std::int32_t top_blocks = kQsaTopBlocksDefault);
 
 // A group of two to eight single-token sequences. Positions and page planes are per
 // sequence. The resident INT8 layers have two KV heads.

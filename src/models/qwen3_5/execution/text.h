@@ -16,6 +16,7 @@
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
+#include "models/qwen3_5/execution/rope_axes.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
 #include "models/qwen3_5/execution/steering.h"
@@ -122,6 +123,9 @@ enum class SegmentOutput : std::uint8_t {
 struct PrefillSegment {
     // The segment's tokens: a lane's prompt up to its frontier, or one branch's own tokens.
     std::span<const int> ids;
+    // The lane the segment runs on: its indexer state, KV row and stream pool
+    // (QSA only; 0 otherwise).
+    std::uint32_t lane                  = 0;
     // The absolute position of ids[0]; a branch continues its read's prompt frontier.
     std::uint32_t begin                 = 0;
     std::int32_t kv_table_row           = 0;
@@ -221,12 +225,33 @@ public:
     // residual after the embedding and after each write to it (ops::steer_residual).
     void set_steering(const SteeringView* steering) noexcept { steering_ = steering; }
 
+    // --qwen38-27b-qsa: the full-attention layers' block indexer state; null keeps every
+    // layer on its dense path.
+    void set_qsa_indexer(qwen3_5::QsaIndexerState* state) noexcept { qsa_indexer_ = state; }
+
+    // --qwen38-27b-qsa: the lane of each part of the next sparse call, in part order: the
+    // rows of a decode/verify batch, the segments of a batched prefill, or one element for
+    // a single-sequence call. Each part scores, appends and reads through its lane's
+    // indexer state and stream pool.
+    void set_sequence_lanes(std::span<const std::uint32_t> lanes) {
+        sequence_lanes_.assign(lanes.begin(), lanes.end());
+    }
+
+    // --qwen38-27b-qsa: one row-bound KV view per part of the next sparse call, in part
+    // order; empty keeps the single-sequence view the constructor took.
+    void set_qsa_kv_views(std::span<const qwen3_5::PagedKVCacheView> views) {
+        qsa_kv_views_.assign(views.begin(), views.end());
+    }
+
     void set_prefill_split_frontier(std::int64_t position) noexcept {
         prefill_split_frontier_ = position;
     }
 
     // Route prefill prompt attention through the fast INT8-KV prompt kernel.
     void set_fast_prefill_kernel(bool enabled) noexcept { fast_prefill_kernel_ = enabled; }
+
+    // --qsa-prefill: run prefill on the QSA sparse branch instead of dense attention.
+    void set_qsa_prefill(bool enabled) noexcept { qsa_prefill_ = enabled; }
 
     void set_rewrite_checkpoint_hidden_output(Tensor* output) noexcept {
         rewrite_checkpoint_hidden_output_ = output;
@@ -349,6 +374,45 @@ private:
         return mtp_kv_.valid() || batch_mtp_kv_ != nullptr;
     }
 
+    // The QSA-27B branch of attn_mix for a layer carrying the block indexer: the indexer's
+    // rows of the normalized residual, the explicit KV append, the indexer's persistent pool,
+    // and the attention itself, writing its ungated output into `attention`. A prefill call
+    // already has the layer's complete KV (resident or staged), so it takes the read-only dense
+    // causal route; decode/verify keep the sparse route because their stream pool holds only
+    // the selected blocks. `qsa_indexer_append` runs on both routes.
+    void run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden, InputBasis basis,
+                 const Tensor& qn, const Tensor& kn, const Tensor& value, const Tensor& attention,
+                 const Tensor& positions, const Tensor& rope_positions, int full_attention_index,
+                 std::int32_t total, Phase phase, cudaStream_t stream);
+    // --qsa-lookahead (NINFER_QSA_LOOKAHEAD=1): the indexer of the next full-attention layer
+    // runs at the end of the previous full-attention layer, on that layer's output residual,
+    // three layers before the target layer. `target` is the target layer's block parameters
+    // (its input norm and indexer weights); `x` is the residual after the preparing layer's
+    // block. The selection waits in workspace until the target layer's run_qsa consumes it.
+    void qsa_lookahead_prepare(const BlockParameters& target, int target_full_index, const Tensor& x,
+                               Phase phase);
+    // One part of a QSA call's columns, in part order: a segment of a batched prefill, a row of
+    // a decode/verify batch, or the whole call.
+    struct QsaCallPart {
+        std::int32_t column = 0;
+        std::int32_t width  = 0;
+    };
+    [[nodiscard]] std::vector<QsaCallPart> qsa_call_parts(std::int32_t total) const;
+    // The indexer of one call part: its query and key projections of `hidden` (the normalized
+    // residual in `basis`), the pool append, and (unless `dense_prefill`) the block selection,
+    // written into the caller's `selected` [block_budget, width] and `counts` [width] planes.
+    // The caller owns the planes so a lookahead preparation can keep them across layers; the
+    // call's own scratch is transient.
+    void qsa_indexer_append_select(const QsaIndexerParameters& qsa, const Tensor& hidden,
+                                   InputBasis basis, const Tensor& call_positions,
+                                   const Tensor& rope_positions, std::int32_t part_column,
+                                   std::int32_t width, std::uint32_t lane,
+                                   int full_attention_index, Phase phase, bool dense_prefill,
+                                   Tensor* selected, Tensor* counts, cudaStream_t stream);
+    // Whether a call of `phase` skips the indexer's selection (a dense prefill), as run_qsa
+    // decides it: --qsa-prefill forces the sparse route, NINFER_QSA_DENSE_PREFILL=0 does too,
+    // and the default keeps prefill dense.
+    [[nodiscard]] bool qsa_dense_prefill(Phase phase) const noexcept;
     // `kv_only` appends the layer's K/V rows and returns before its attention output.
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase,
                   bool kv_only = false);
@@ -558,9 +622,17 @@ private:
     Tensor& prefill_hidden_;
     std::uint32_t prefill_chunk_;
     bool fast_prefill_kernel_ = false;
+    // --qsa-prefill overrides the legacy NINFER_QSA_DENSE_PREFILL env read below; when unset
+    // (false) that env still decides. See TextContext::run_qsa's dense_prefill_opt.
+    bool qsa_prefill_ = false;
     std::uint32_t text_kv_base_;
     const Tensor* active_cache_positions_                                          = nullptr;
     const Tensor* active_rope_positions_                                           = nullptr;
+    // Host copy of the active prefill chunk's cache positions (an explicit vector for a batched
+    // prefill, or a contiguous start position for a chunk prefill). The SSD wide path uses it to
+    // avoid a per-layer D2H sync that would serialize CPU history reads behind GPU compute.
+    const std::int32_t* active_positions_host_                                     = nullptr;
+    std::int32_t active_positions_start_                                           = -1;
     const Tensor* active_kv_table_rows_                                            = nullptr;
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;
@@ -612,6 +684,31 @@ private:
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
     const SteeringView* steering_               = nullptr;
+    // --qwen38-27b-qsa: the full-attention layers' block indexer state (rank 0); null keeps
+    // every layer on its dense path.
+    qwen3_5::QsaIndexerState* qsa_indexer_ = nullptr;
+    // --qwen38-27b-qsa: the lane of each part of the current sparse call, in part order;
+    // empty for a call the sparse branch does not serve.
+    std::vector<std::uint32_t> sequence_lanes_;
+    // --qwen38-27b-qsa: the row-bound KV view of each part of the current sparse call, in
+    // part order; empty falls back to the single-sequence view `kv_`.
+    std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views_;
+    // --qsa-lookahead (NINFER_QSA_LOOKAHEAD=1, read at the start of every pass): the indexer of
+    // each full-attention layer after the first runs three layers early, at the end of the
+    // previous full-attention layer. Off by default.
+    bool qsa_lookahead_ = false;
+    int qsa_lookahead_distance_ = 4;
+    // The selection prepared at the previous full-attention layer's end for the next one. The
+    // planes live in workspace from the pass's first preparation until the pass ends and every
+    // preparing layer of the pass reuses them; `target_full_index` is -1 when nothing is pending.
+    struct QsaLookaheadPending {
+        int target_full_index = -1;
+        std::int32_t total    = 0;
+        bool dense_prefill    = false;
+        std::vector<Tensor> selected;
+        std::vector<Tensor> counts;
+    };
+    QsaLookaheadPending qsa_lookahead_pending_[2];
     // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
     bool mtp_draft_hidden_                      = false;
     // The visit run_stage_layers is issuing when it carries low-rank updates.

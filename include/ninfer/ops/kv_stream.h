@@ -2,6 +2,7 @@
 
 #include "core/paged_kv_view.h"
 #include "core/tensor.h"
+#include "ninfer/ops/qsa_budget.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -60,11 +61,28 @@ struct KvStreamMap {
     std::int32_t** tables    = nullptr; // [owners] every owner's table (device pointers)
     std::int32_t blocks = 0, slots = 0;
     std::int32_t owner = 0, owners = 1; // this map's owner of the pool, and how many share it
+    // QSA RAM-streamed single-owner maps (kv_stream_map only) also carry copy_primary below:
+    // the partition resolve's list classes and optional per-lane overflow words. Shared maps
+    // and the plain resolve leave these untouched (copy_primary is nullptr, round_flags nullptr).
+    std::int32_t* copy_primary = nullptr; // [slots + 8] partition list classes
+    std::int32_t* round_flags  = nullptr; // optional device I32 [lanes], one overflow word per lane
+    std::uint32_t lane         = 0;
 };
 
-// The slots a pool needs so that one call of `tokens` queries always fits.
-[[nodiscard]] constexpr std::int32_t kv_stream_minimum_slots(std::int32_t tokens) noexcept {
-    return tokens * kKvStreamQueryBlocks;
+// The slots a pool needs so that one call of `tokens` queries always fits, each query holding
+// `query_blocks` blocks (its selection plus its own incomplete block).
+[[nodiscard]] constexpr std::int32_t
+kv_stream_minimum_slots(std::int32_t tokens,
+                        std::int32_t query_blocks = kKvStreamQueryBlocks) noexcept {
+    return tokens * query_blocks;
+}
+
+// The slots a verification needs when only column 0's shortlist is guaranteed: one query's
+// `stride` selected blocks plus the blocks the call writes. Shared by the QSA RAM-stream planning
+// floor and the partition resolve's per-call bound so they cannot drift apart.
+[[nodiscard]] constexpr std::int32_t
+kv_stream_single_column_slots(std::int32_t stride, std::int32_t tokens) noexcept {
+    return stride + (tokens + kKvStreamPageTokens - 2) / kKvStreamPageTokens + 1;
 }
 
 // Device bytes of one map, and the map laid out in `memory` (256-byte aligned, that many bytes).
@@ -103,10 +121,33 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
                        const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
                        const PagedKVLayerView& pool, cudaStream_t stream);
 
+// QSA RAM-streamed form for a single-owner map from kv_stream_map. `selected` is I32
+// [top_blocks, tokens] with 1 <= top_blocks <= kQsaTopBlocksMax. `draft_columns` says whether
+// columns 1.. are speculative drafts: only then may an overflow drop them and zero their shortlist
+// counts (control[3] = 1, the round commits column 0 alone). A call whose columns are all committed
+// tokens passes false: every block it reads is primary and an overflow sets control[3] = 2 so the
+// caller refuses the round instead of computing from missing KV. Any overflow code > 0 is also
+// atomicMax'ed into map.round_flags[map.lane] when round_flags != nullptr. Never writes
+// control[kLimitWord]. Capturable: grid sizes are fixed.
+void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
+                       const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
+                       const PagedKVLayerView& pool, bool draft_columns, cudaStream_t stream);
+
 // Evicts the resident blocks of the `tokens` positions from the device I32 word
 // `first_position` (first / 4 .. (first + tokens - 1) / 4). Capturable.
 void kv_stream_evict(const KvStreamMap& map, const Tensor& first_position, std::int32_t tokens,
                      cudaStream_t stream);
+// Evicts the resident blocks in block range [first_block, end_block). Capturable.
+void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
+                     cudaStream_t stream);
+
+// Before MTP acceptance, withhold every draft of a lane whose pools overflowed this round:
+// zeroes current_extents[row] where round_flags[row_lanes[row]] != 0 so the acceptance kernel
+// licenses column 0 alone with its own bookkeeping. row_lanes U32 [rows], extents I32 [rows].
+void kv_stream_degrade_verify_extents(const std::int32_t* round_flags,
+                                      const std::uint32_t* row_lanes,
+                                      std::int32_t* current_extents, std::int32_t rows,
+                                      cudaStream_t stream);
 
 // Whether the current device prefers the page copy for this history and query count.
 [[nodiscard]] bool kv_stream_selective_stage(KvCacheStorage storage, std::int32_t heads,

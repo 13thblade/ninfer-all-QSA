@@ -25,6 +25,7 @@ namespace {
 
 constexpr int kResolveThreads = 1024;
 constexpr int kTopBlocks      = 512;
+constexpr int kRefNone = 0, kRefDraft = 1, kRefPrimary = 2;
 constexpr int kHostPage       = kPagedKVPageSize;
 constexpr int kBlocksPerPage  = kHostPage / kKvStreamPageTokens; // 16
 // Blocks one call writes: positions first .. first + 15 span at most five blocks.
@@ -233,6 +234,292 @@ __global__ void __launch_bounds__(kResolveThreads)
     }
 }
 
+__global__ void __launch_bounds__(kResolveThreads)
+    resolve_partition_kernel(KvStreamMap m, const int* __restrict__ first_word,
+                   const int* __restrict__ selected, int* __restrict__ counts, int tokens,
+                   int selected_stride, bool draft_columns) {
+    __shared__ int s_misses, s_lookups, s_refreshes, s_cut, s_primary;
+    __shared__ int s_listed, s_written; // compact copy-list indices, independent of s_misses
+    __shared__ int s_evicted_draft;     // draft slots this call reclaimed for a primary block
+    __shared__ int warp_sums[32];
+    __shared__ int read_written[kWrittenBlocks];
+    __shared__ int refresh_block[kWrittenBlocks], refresh_slot[kWrittenBlocks];
+    const int first = *first_word;
+    const int low   = first / kKvStreamPageTokens;
+    const int high  = (first + tokens - 1) / kKvStreamPageTokens; // inclusive
+    const int epoch = m.control[0] + 1;
+    // s_misses counts every distinct miss, including those beyond the copy list. The list
+    // itself stays compact: at most one entry per pool slot for column selections, then the
+    // blocks this call wrote. Column 0 ran first, so its whole shortlist is always listed.
+    const int capacity = m.slots + kWrittenBlocks;
+    if (threadIdx.x == 0) {
+        s_misses    = 0;
+        s_lookups   = 0;
+        s_refreshes = 0;
+        s_primary   = 0;
+        s_listed    = 0;
+        s_written   = 0;
+        s_evicted_draft = 0;
+        // Overflow status describes this resolve only, never the previous round's.
+        m.control[3]  = 0;
+    }
+    if (threadIdx.x < kWrittenBlocks) read_written[threadIdx.x] = 0;
+    __syncthreads();
+    // Reference bits describe this resolve only: column 0 and the blocks the call wrote are what
+    // the fallback keeps, a draft column's may be reclaimed. Clearing them here (instead of
+    // letting the clock decay a bit two passes later) keeps a stale bit from pinning a slot and
+    // makes "the pool may take this slot" answerable in one pass.
+    for (int i = threadIdx.x; i < m.slots; i += kResolveThreads) { m.slot_ref[i] = kRefNone; }
+    __syncthreads();
+
+    // 1. Every block a query reads: a resident one takes this call's stamp and its reference
+    //    bit, a missing one is claimed exactly once (-1 -> -2). The blocks this call wrote wait
+    //    for step 2. A query's own incomplete block is always among them.
+    //    1a runs column 0 alone: a block can appear in several columns' shortlists, and without
+    //    the barrier a draft column could claim it first and it would never be marked as a block
+    //    the fallback has to keep. 1b then handles the draft columns.
+    int lookups = 0;
+    {
+        const int p      = first;
+        const int count  = counts[0];
+        const bool tail  = (p + 1) % kKvStreamPageTokens != 0;
+        const int* list  = selected;
+        const int blocks = count + (tail ? 1 : 0);
+        for (int i = threadIdx.x; i < blocks; i += kResolveThreads) {
+            const int b = i < count ? list[i] : p / kKvStreamPageTokens;
+            if (b >= low && b <= high) {
+                read_written[b - low] = 1;
+                continue;
+            }
+            ++lookups;
+            const int slot = m.table[b];
+            if (slot >= 0) {
+                m.slot_ref[slot]   = kRefPrimary;
+            } else if (slot == -1 && atomicCAS(&m.table[b], -1, -2) == -1) {
+                const int at = atomicAdd(&s_misses, 1);
+                if (at < m.slots) {
+                    const int pos       = atomicAdd(&s_listed, 1);
+                    m.copy_block[pos]   = b;
+                    m.copy_primary[pos] = 1;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int q = 1; q < tokens; ++q) {
+        const int p      = first + q;
+        const int count  = counts[q];
+        const bool tail  = (p + 1) % kKvStreamPageTokens != 0;
+        const int* list  = selected + static_cast<long long>(q) * selected_stride;
+        const int blocks = count + (tail ? 1 : 0);
+        for (int i = threadIdx.x; i < blocks; i += kResolveThreads) {
+            const int b = i < count ? list[i] : p / kKvStreamPageTokens;
+            if (b >= low && b <= high) {
+                read_written[b - low] = 1;
+                continue;
+            }
+            ++lookups;
+            const int slot = m.table[b];
+            if (slot >= 0) {
+                // A draft column never downgrades a block column 0 already reads: the fallback
+                // may take a draft's slot, never a primary one. A call without draft columns
+                // reads only committed tokens, so every block it reads is primary.
+                if (!draft_columns || m.slot_ref[slot] == kRefPrimary) {
+                    m.slot_ref[slot] = kRefPrimary;
+                } else {
+                    m.slot_ref[slot] = kRefDraft;
+                }
+            } else if (slot == -1 && atomicCAS(&m.table[b], -1, -2) == -1) {
+                const int at = atomicAdd(&s_misses, 1);
+                if (at < m.slots) {
+                    const int pos       = atomicAdd(&s_listed, 1);
+                    m.copy_block[pos]   = b;
+                    m.copy_primary[pos] = draft_columns ? 0 : 1;
+                }
+            }
+        }
+    }
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+    __syncthreads();
+
+    // 2. The blocks this call wrote: one the call reads is copied again (into its slot when it
+    //    has one), one it does not read leaves the pool, so no slot keeps bytes the host copy
+    //    has replaced.
+    if (threadIdx.x <= high - low) {
+        const int b    = low + threadIdx.x;
+        const int slot = m.table[b];
+        if (read_written[threadIdx.x] != 0) {
+            atomicAdd(&s_lookups, 1);
+            if (slot >= 0) {
+                m.slot_ref[slot]   = kRefPrimary;
+                const int r        = atomicAdd(&s_refreshes, 1);
+                refresh_block[r]   = b;
+                refresh_slot[r]    = slot;
+            } else {
+                (void)atomicAdd(&s_misses, 1);
+                m.table[b] = -2;
+                // Written blocks are listed after the column selections in a compact tail, so
+                // an overflowing union can never crowd them out of the copy list.
+                const int w   = atomicAdd(&s_written, 1);
+                const int pos = s_listed + w;
+                if (pos < capacity) {
+                    m.copy_block[pos]   = b;
+                    // 2 marks a block this call wrote (not a selected history block): a verify
+                    // call whose trailing columns clamp their position can leave the last block
+                    // of [low, high] unwritten, and the hot-pool copy skips it instead of
+                    // treating it as a missing prefetch.
+                    m.copy_primary[pos] = 2;
+                }
+            }
+        } else if (slot >= 0) {
+            m.table[b]         = -1;
+            m.slot_block[slot] = -1;
+        }
+    }
+    __syncthreads();
+
+    // 3. Primary first: column 0's blocks and the blocks this call wrote move to the front of the
+    //    copy list, so the sweep below hands them slots before any draft column's block. The
+    //    block, its slot and its class move together — the copy kernel pairs them by index, and a
+    //    partial swap would point a block at another block's bytes. One thread does it: the kernel
+    //    is single-CTA and the list is bounded by the pool size.
+    const int need = s_misses;
+    const int limit = m.control[kLimitWord];
+    const int n = limit > 0 && limit < m.slots ? limit : m.slots;
+    const int listed = s_listed + s_written;
+    if (threadIdx.x == 0) {
+        int write = 0;
+        for (int k = 0; k < listed; ++k) {
+            if (m.copy_primary[k] == 0) { continue; }
+            if (write != k) {
+                const int block   = m.copy_block[write];
+                const int slot    = m.copy_slot[write];
+                const int primary = m.copy_primary[write];
+                m.copy_block[write]   = m.copy_block[k];
+                m.copy_slot[write]    = m.copy_slot[k];
+                m.copy_primary[write] = m.copy_primary[k];
+                m.copy_block[k]   = block;
+                m.copy_slot[k]    = slot;
+                m.copy_primary[k] = primary;
+            }
+            ++write;
+        }
+        s_primary = write;
+    }
+    __syncthreads();
+
+    // 4. One slot per missing block: a clock sweep from the hand, a window of at most one slot
+    //    per thread (a pool smaller than the CTA must not show a slot to two threads). A slot this
+    //    sweep already handed out (stamped with this epoch) is never taken twice. Two passes: the
+    //    first takes only slots nothing reads this round, so a pool that has filled with older
+    //    blocks still serves a verification whose own union fits; the second may reclaim a draft
+    //    column's slot, which costs that column its KV and is reported as a recoverable overflow.
+    //    Column 0's blocks and the blocks the call wrote are in the first `s_primary` entries of
+    //    the copy list and are never reclaimed.
+    const int target = need < n ? need : n;
+    const int window = n < kResolveThreads ? n : kResolveThreads;
+    const bool sweeps = static_cast<int>(threadIdx.x) < window;
+    int hand = m.control[1], got = 0;
+    for (int pass = 0; pass < 2 && got < target; ++pass) {
+        const bool reclaim_drafts = pass == 1;
+        for (int scanned = 0; got < target && scanned < 3 * n; scanned += window) {
+            const int j     = static_cast<int>((static_cast<long long>(hand) + threadIdx.x) % n);
+            const bool mine = sweeps && m.slot_stamp[j] == epoch;
+            const bool idle = m.slot_block[j] < 0 || m.slot_ref[j] == kRefNone;
+            const bool taken = sweeps && !mine &&
+                               (idle || (reclaim_drafts && m.slot_ref[j] == kRefDraft));
+            int total        = 0;
+            const int rank   = block_scan(taken ? 1 : 0, warp_sums, total);
+            const int want   = target - got;
+            if (threadIdx.x == 0) s_cut = window;
+            __syncthreads();
+            // The hand stops just past the last slot taken.
+            if (taken && rank == want - 1) s_cut = threadIdx.x + 1;
+            __syncthreads();
+            const int cut = s_cut;
+            if (taken && rank < want) {
+                m.copy_slot[got + rank] = j;
+                m.slot_stamp[j]         = epoch; // a sweep that wraps around must not take it twice
+                if (m.slot_ref[j] == kRefDraft) { atomicAdd(&s_evicted_draft, 1); }
+            }
+            got += total < want ? total : want;
+            hand = static_cast<int>((static_cast<long long>(hand) + cut) % n);
+            __syncthreads();
+        }
+    }
+
+    const int placed = got < need ? got : need;
+
+    // 4. Re-point the table; the rewritten blocks join the copies in their own slots.
+    for (int k = threadIdx.x; k < listed; k += kResolveThreads) {
+        const int b = m.copy_block[k];
+        if (k >= placed) {
+            m.table[b] = -1; // a draft column's block the pool could not hold
+            continue;
+        }
+        const int slot = m.copy_slot[k];
+        const int old  = m.slot_block[slot];
+        if (old >= 0) m.table[old] = -1;
+        m.slot_block[slot] = b;
+        m.slot_ref[slot]   = m.copy_primary[k] != 0 ? kRefPrimary : kRefDraft;
+        m.table[b]         = slot;
+    }
+    if (placed < need) {
+        // Blocks claimed beyond the copy list are still -2 in the table. Reset them so the
+        // map and the attention's block table agree; only an overflowing round pays this scan.
+        __syncthreads();
+        for (int b = threadIdx.x; b < m.blocks; b += kResolveThreads) {
+            if (m.table[b] == -2) { m.table[b] = -1; }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x < s_refreshes) {
+        const int at = placed + threadIdx.x;
+        m.copy_block[at]   = refresh_block[threadIdx.x];
+        m.copy_slot[at]    = refresh_slot[threadIdx.x];
+        // 3 marks a written block refreshed in place: it is a block of [low, high] the call
+        // reads, so the hot-pool copy skips it if it is a clamped column's phantom block.
+        m.copy_primary[at] = 3;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int copies = placed + s_refreshes;
+        m.control[0]     = epoch;
+        m.control[1]     = hand;
+        m.control[2]     = copies;
+        if (placed < need || s_evicted_draft > 0) {
+            // Code 2 means the blocks this call must keep did not fit: column 0's shortlist (or,
+            // for a call without draft columns, any committed column's) would be dirty, so no
+            // in-place degradation is safe and the caller refuses the call instead of returning
+            // hidden states computed from missing KV. Code 1 also covers a call that placed every
+            // missing block by reclaiming a draft column's slot: that column's KV is gone, so its
+            // drafts are withheld even though the pool looked roomy.
+            const int code = draft_columns && s_primary <= placed ? 1 : 2;
+            m.control[3]   = code;
+        m.control[11] = need;
+        m.control[12] = placed;
+        m.control[13] = s_primary;
+        m.control[14] = placed < s_primary ? placed : s_primary;
+            if (m.round_flags != nullptr) {
+                atomicMax(m.round_flags + m.lane, code);
+            }
+            if (draft_columns && m.round_flags != nullptr) {
+                // The dropped draft blocks are -1 in the table. sparse_softmax_attention indexes
+                // the table without a bounds check, so empty the draft columns' shortlists: they
+                // then read only their own incomplete block, which the call wrote and resolve
+                // kept. The MTP acceptance path withholds their drafts entirely. A call whose
+                // columns are committed tokens never takes this path: emptying one of them would
+                // make a real prompt position attend to a single block.
+                for (int q = 1; q < tokens; ++q) { counts[q] = 0; }
+            }
+        }
+        unsigned long long* c = counters(m);
+        c[0] += 1ull;
+        c[1] += static_cast<unsigned long long>(s_lookups);
+        c[2] += static_cast<unsigned long long>(copies);
+    }
+}
+
 // Copy k of the last resolve: block b's rows of every head and plane, from its host page into
 // its slot, in 8-byte words.
 __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Planes planes) {
@@ -306,6 +593,24 @@ __global__ void evict_kernel(KvStreamMap m, const int* __restrict__ first_word, 
             m.slot_block[slot] = -1;
         }
     }
+}
+
+__global__ void evict_range_kernel(KvStreamMap m, int first_block, int end_block) {
+    for (int b = first_block + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+         b < end_block; b += static_cast<int>(gridDim.x * blockDim.x)) {
+        const int slot = m.table[b];
+        if (slot >= 0) {
+            m.table[b]         = -1;
+            m.slot_block[slot] = -1;
+        }
+    }
+}
+
+__global__ void degrade_extents_kernel(const std::int32_t* __restrict__ flags,
+                                       const std::uint32_t* __restrict__ row_lanes,
+                                       std::int32_t* __restrict__ extents, int rows) {
+    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row < rows && flags[row_lanes[row]] != 0) { extents[row] = 0; }
 }
 
 // Selective staging: the pages one call reads, and their copy from the host copy into a fully
@@ -432,7 +737,11 @@ std::size_t kv_stream_shared_bytes(std::int32_t blocks, std::int32_t slots, std:
 }
 
 std::size_t kv_stream_map_bytes(std::int32_t blocks, std::int32_t slots) {
-    return kv_stream_table_bytes(blocks) + kv_stream_shared_bytes(blocks, slots, 1);
+    require(slots > 0, "a map needs slots");
+    const std::size_t primary_bytes =
+        aligned(static_cast<std::size_t>(slots + kWrittenBlocks) * sizeof(std::int32_t));
+    return kv_stream_table_bytes(blocks) + primary_bytes +
+           kv_stream_shared_bytes(blocks, slots, 1);
 }
 
 KvStreamMap kv_stream_shared_map(void* memory, std::int32_t blocks, std::int32_t slots,
@@ -473,9 +782,17 @@ KvStreamMap kv_stream_owner_map(const KvStreamMap& shared, void* table, std::int
 
 KvStreamMap kv_stream_map(void* memory, std::int32_t blocks, std::int32_t slots) {
     require(memory != nullptr, "the map needs memory");
+    const std::size_t table_bytes = kv_stream_table_bytes(blocks);
+    const std::size_t primary_bytes =
+        aligned(static_cast<std::size_t>(slots + kWrittenBlocks) * sizeof(std::int32_t));
     auto* at = static_cast<unsigned char*>(memory);
-    return kv_stream_owner_map(
-        kv_stream_shared_map(at + kv_stream_table_bytes(blocks), blocks, slots, 1), at, 0);
+    auto* primary = reinterpret_cast<std::int32_t*>(at + table_bytes);
+    KvStreamMap map = kv_stream_owner_map(
+        kv_stream_shared_map(at + table_bytes + primary_bytes, blocks, slots, 1), at, 0);
+    map.copy_primary = primary;
+    map.round_flags  = nullptr;
+    map.lane         = 0;
+    return map;
 }
 
 void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream, std::int32_t limit) {
@@ -524,6 +841,55 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         static_cast<const int*>(counts.data), tokens);
     CUDA_CHECK(cudaGetLastError());
     copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
+                       const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
+                       const PagedKVLayerView& pool, bool draft_columns, cudaStream_t stream) {
+    require(map.table != nullptr && map.copy_primary != nullptr, "a map from kv_stream_map is required");
+    require(map.owners == 1, "the partition resolve takes a single-owner map");
+    require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
+                selected.ne[0] >= 1 && selected.ne[0] <= kQsaTopBlocksMax && selected.ne[1] > 0,
+            "selected must be contiguous I32 [top_blocks, tokens]");
+    const std::int32_t tokens = selected.ne[1];
+    const std::int32_t stride = selected.ne[0];
+    require(tokens <= kKvStreamMaxTokens, "a resolved call has at most 16 queries");
+    require(map.slots >= kv_stream_single_column_slots(stride, tokens),
+            "the pool cannot hold column 0's blocks of one call");
+    require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
+                counts.ne[0] == tokens,
+            "counts must be contiguous I32 [tokens]");
+    require(first_position.dtype == DType::I32 && first_position.data != nullptr,
+            "first_position must be a device I32 word");
+    const Planes planes = planes_of(map, host, pool);
+    resolve_partition_kernel<<<1, kResolveThreads, 0, stream>>>(
+        map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
+        static_cast<int*>(counts.data), tokens, stride, draft_columns);
+    CUDA_CHECK(cudaGetLastError());
+    copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_degrade_verify_extents(const std::int32_t* round_flags,
+                                      const std::uint32_t* row_lanes,
+                                      std::int32_t* current_extents, std::int32_t rows,
+                                      cudaStream_t stream) {
+    require(round_flags != nullptr && row_lanes != nullptr && current_extents != nullptr && rows > 0,
+            "the round fallback needs flags, row lanes and extents");
+    const int grid = (rows + 255) / 256;
+    degrade_extents_kernel<<<grid, 256, 0, stream>>>(round_flags, row_lanes, current_extents, rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
+                     cudaStream_t stream) {
+    require(map.table != nullptr, "an empty map");
+    first_block = std::max(first_block, 0);
+    end_block   = std::min(end_block, map.blocks);
+    if (first_block >= end_block) { return; }
+    const int grid = std::clamp((end_block - first_block + 255) / 256, 1, 1024);
+    evict_range_kernel<<<grid, 256, 0, stream>>>(map, first_block, end_block);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -38,7 +38,8 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kDim = 256, kTop = 512, kPage = 64, kBlock = 4;
+constexpr int kDim = 256, kTop = 512, kQHeads = 24, kKvHeads = 2, kPage = 64, kBlock = 4;
+constexpr int kDefaultTop = ops::kQsaTopBlocksDefault;
 
 const char* storage_name(KvCacheStorage storage) {
     switch (storage) {
@@ -225,22 +226,24 @@ struct Layer {
 // Device inputs of one call of up to 16 (narrow) or `wide` tokens at fixed addresses.
 struct Inputs {
     DeviceBuffer k, v, positions, first, selected, counts, q;
-
-    Inputs(int capacity, int heads, int query_heads)
+    Inputs(int capacity, int heads, int query_heads, int top)
         : k(std::size_t(capacity) * heads * kDim * sizeof(float)), v(k.bytes),
           positions(std::size_t(capacity) * 4), first(4),
-          selected(std::size_t(kTop) * ops::kKvStreamMaxTokens * 4),
+          selected(std::size_t(top) * ops::kKvStreamMaxTokens * 4),
           counts(std::size_t(ops::kKvStreamMaxTokens) * 4),
           q(std::size_t(ops::kKvStreamMaxTokens) * query_heads * kDim * 2) {}
 };
 
 class Sequence {
 public:
-    Sequence(Layer& layer, std::uint32_t seed, int wide)
-        : layer_(layer), random_(seed), in_(std::max(wide, ops::kKvStreamMaxTokens), layer.heads, layer.query_heads),
+    Sequence(Layer& layer, std::uint32_t seed, int wide, int top = kDefaultTop)
+        : layer_(layer), random_(seed),
+          in_(std::max(wide, ops::kKvStreamMaxTokens), layer.heads, layer.query_heads, top),
           out_stream_(std::size_t(ops::kKvStreamMaxTokens) * layer_.query_heads * kDim * 2),
           out_resident_(out_stream_.bytes),
-          workspace_(ops::sparse_softmax_attention_workspace_bytes(ops::kKvStreamMaxTokens)) {}
+          workspace_(ops::sparse_softmax_attention_workspace_bytes(ops::kKvStreamMaxTokens,
+                                                                 layer.storage, top)),
+          top_(top) {}
 
     int position() const { return position_; }
     void rewind(int to) { position_ = to; }
@@ -279,23 +282,23 @@ public:
     }
 
     // Random selections and queries for `t` queries at the current position: recent blocks and
-    // far ones, ascending and distinct, at most 512.
+    // far ones, ascending and distinct, at most 	op.
     void select(int t, cudaStream_t stream) {
-        std::vector<std::int32_t> selected(std::size_t(kTop) * t, -1);
+        std::vector<std::int32_t> selected(std::size_t(top_) * t, -1);
         std::vector<std::int32_t> counts(static_cast<std::size_t>(t));
         for (int q = 0; q < t; ++q) {
             const int complete = (position_ + q + 1) / kBlock;
             std::set<int> chosen;
-            if (complete <= kTop) {
+            if (complete <= top_) {
                 for (int b = 0; b < complete; ++b) chosen.insert(b);
             } else {
                 const int recent = std::min(complete, 96);
                 for (int b = complete - recent; b < complete; ++b) chosen.insert(b);
                 std::uniform_int_distribution<int> any(0, complete - 1);
-                while (int(chosen.size()) < kTop) chosen.insert(any(random_));
+                while (int(chosen.size()) < top_) chosen.insert(any(random_));
             }
             counts[std::size_t(q)] = int(chosen.size());
-            std::copy(chosen.begin(), chosen.end(), selected.begin() + std::ptrdiff_t(q) * kTop);
+            std::copy(chosen.begin(), chosen.end(), selected.begin() + std::ptrdiff_t(q) * top_);
         }
         std::vector<float> q(std::size_t(t) * layer_.query_heads * kDim);
         fill_uniform(q, std::uint32_t(random_()), -1.0f, 1.0f);
@@ -313,21 +316,47 @@ public:
     void streamed(int t, cudaStream_t stream) {
         append_kernels(t, layer_.host_view, stream);
         const Tensor first(in_.first.p, DType::I32, {1});
-        const Tensor selected(in_.selected.p, DType::I32, {kTop, t});
+        const Tensor selected(in_.selected.p, DType::I32, {top_, t});
+        const Tensor counts(in_.counts.p, DType::I32, {t});
+        if (top_ == kDefaultTop) {
+            ops::kv_stream_resolve(layer_.map, first, selected, counts, layer_.host_view,
+                                   layer_.pool_view, stream);
+        } else {
+            ops::kv_stream_resolve(layer_.map, first, selected, counts, layer_.host_view,
+                                   layer_.pool_view, false, stream);
+        }
+        attend(t, layer_.pool_view, out_stream_.p, stream);
+    }
+
+    // A caller-supplied shortlist: the overflow-fallback test gives every column a disjoint
+    // selection. resolve() skips attention, since a degraded round's draft shortlists are
+    // deliberately incomplete and only column 0 is compared.
+    void set_selection(int t, const std::vector<std::int32_t>& blocks,
+                       const std::vector<std::int32_t>& shortlist_counts, cudaStream_t stream) {
+        CUDA_CHECK(cudaMemcpyAsync(in_.selected.p, blocks.data(), blocks.size() * 4,
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(in_.counts.p, shortlist_counts.data(),
+                                   shortlist_counts.size() * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void resolve(int t, cudaStream_t stream, bool draft_columns = true) {
+        append_kernels(t, layer_.host_view, stream);
+        const Tensor first(in_.first.p, DType::I32, {1});
+        const Tensor selected(in_.selected.p, DType::I32, {top_, t});
         const Tensor counts(in_.counts.p, DType::I32, {t});
         ops::kv_stream_resolve(layer_.map, first, selected, counts, layer_.host_view,
-                               layer_.pool_view, stream);
-        attend(t, layer_.pool_view, out_stream_.p, stream);
+                               layer_.pool_view, draft_columns, stream);
     }
 
     void attend(int t, const PagedKVLayerView& cache, void* out, cudaStream_t stream) {
         const Tensor q(in_.q.p, DType::BF16, {kDim, layer_.query_heads, t});
         const Tensor first(in_.first.p, DType::I32, {1});
-        const Tensor selected(in_.selected.p, DType::I32, {kTop, t});
+        const Tensor selected(in_.selected.p, DType::I32, {top_, t});
         const Tensor counts(in_.counts.p, DType::I32, {t});
         Tensor result(out, DType::BF16, {kDim, layer_.query_heads, t});
         ops::sparse_softmax_attention(q, first, selected, counts, cache, 1.0f / 16.0f, workspace_,
-                                      result, stream);
+                                      result, stream, ops::AttentionGate{}, top_);
     }
 
     // The resident twin of the call, then the comparison.
@@ -358,6 +387,13 @@ public:
 
     void advance(int t) { position_ += t; }
 
+    // The shortlist counts after a resolve: an overflowed round empties the draft columns but
+    // keeps column 0's complete selection.
+    [[nodiscard]] std::vector<std::int32_t> counts(int t, cudaStream_t stream) const {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return from_device<std::int32_t>(in_.counts.p, static_cast<std::size_t>(t));
+    }
+
 private:
     Layer& layer_;
     std::mt19937 random_;
@@ -365,6 +401,7 @@ private:
     DeviceBuffer out_stream_, out_resident_;
     WorkspaceArena workspace_;
     int position_ = 0;
+    int top_ = kDefaultTop;
 };
 
 struct Plan {
@@ -373,12 +410,14 @@ struct Plan {
     std::vector<int> widths;
     bool rewrites = false, wide_calls = false, graph = false;
     bool kv_graph = false; // every 13th call appends 4 positions only, replayed from a graph
+    int top = kDefaultTop;
 };
 
 int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed, int heads = 2,
-        int group = 12) {
+        int group = 12, int top = -1) {
+    if (top < 0) { top = plan.top; }
     Layer layer(storage, plan.length, plan.slots, heads, group);
-    Sequence sequence(layer, seed, 64);
+    Sequence sequence(layer, seed, 64, top);
     std::mt19937 random(seed ^ 0x5bd1e995u);
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -687,6 +726,124 @@ int run_limited(KvCacheStorage storage, std::uint32_t seed) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     std::cout << base << ": " << counters.copies << " copies, limit " << limit << " of "
               << layer.slots << '\n';
+
+// A verification whose columns' union exceeds the pool must still leave column 0's shortlist
+// complete. The copy list is bounded by the pool, so this also pins the overflow path's
+// no-out-of-bounds guarantee and the per-resolve clearing of the overflow word.
+int run_overflow_fallback(KvCacheStorage storage, std::uint32_t seed) {
+    constexpr int kTop = 8, kColumns = 8;
+    const int slots = ops::kv_stream_single_column_slots(kTop, kColumns);
+    Layer layer(storage, 4096, slots);
+    DeviceBuffer round_flags(sizeof(std::int32_t));
+    round_flags.fill(0);
+    layer.map.round_flags = static_cast<std::int32_t*>(round_flags.p);
+    layer.map.lane        = 0;
+    Sequence sequence(layer, seed, 64, kTop);
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    int failures = 0;
+    const std::string label = "kv_stream overflow fallback";
+    const auto check = [&](bool ok, const char* what) {
+        if (!ok) { std::cerr << label << ": " << what << '\n'; ++failures; }
+    };
+    for (int i = 0; i < 8; ++i) { sequence.wide(64, stream); } // 512 written positions
+
+    sequence.append(kColumns, stream);
+    std::vector<std::int32_t> selected(std::size_t(kTop) * kColumns, -1);
+    for (int q = 0; q < kColumns; ++q) {
+        for (int i = 0; i < kTop; ++i) {
+            selected[std::size_t(q) * kTop + i] = q * kTop + i;
+        }
+    }
+    sequence.set_selection(kColumns, selected, std::vector<std::int32_t>(kColumns, kTop), stream);
+    sequence.resolve(kColumns, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const auto control = from_device<std::int32_t>(layer.map.control, 16);
+    const auto table   = from_device<std::int32_t>(layer.map.table, std::size_t(layer.blocks));
+    check(control[10] > slots, "the columns' union exceeds the pool");
+    check(control[3] == 1, "a draft-only overflow is recoverable");
+    check(control[12] >= kTop && control[12] == control[13],
+          "every block the fallback must keep was placed");
+    const auto flags = from_device<std::int32_t>(round_flags.p, 1);
+    check(flags[0] == 1, "the device round flag reports the recoverable overflow");
+    const auto shortlists = sequence.counts(kColumns, stream);
+    check(shortlists[0] == kTop, "column 0 keeps its complete shortlist");
+    bool drafts_withheld = true;
+    for (int q = 1; q < kColumns; ++q) {
+        if (shortlists[std::size_t(q)] != 0) { drafts_withheld = false; }
+    }
+    check(drafts_withheld,
+          "draft columns read no block that the overflow left out of the pool");
+    for (int b = 0; b < kTop; ++b) {
+        check(table[std::size_t(b)] >= 0, "column 0's block is resident");
+    }
+    bool dropped = false;
+    for (int b = kTop; b < kTop * kColumns; ++b) {
+        if (table[std::size_t(b)] == -1) { dropped = true; break; }
+    }
+    check(dropped, "a draft column's block was dropped");
+    failures += layer.check(label, stream);
+
+    // A call whose columns are all committed tokens must not degrade: emptying a column would
+    // make a real prompt position attend to a single block. It reports code 2 and leaves every
+    // shortlist intact, which is what a prefill relies on.
+    {
+        Layer committed(storage, 4096, slots);
+        DeviceBuffer committed_flags(sizeof(std::int32_t));
+        committed_flags.fill(0);
+        committed.map.round_flags = static_cast<std::int32_t*>(committed_flags.p);
+        committed.map.lane        = 0;
+        Sequence committed_sequence(committed, seed, 64, kTop);
+        for (int i = 0; i < 8; ++i) { committed_sequence.wide(64, stream); }
+        committed_sequence.append(kColumns, stream);
+        committed_sequence.set_selection(kColumns, selected,
+                                         std::vector<std::int32_t>(kColumns, kTop), stream);
+        committed_sequence.resolve(kColumns, stream, false);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto committed_control = from_device<std::int32_t>(committed.map.control, 16);
+        check(committed_control[10] > slots, "the committed union exceeds the pool");
+        check(committed_control[3] == 2, "a committed call refuses an overflowing pool");
+        const auto committed_counts = committed_sequence.counts(kColumns, stream);
+        bool kept = true;
+        for (int q = 0; q < kColumns; ++q) {
+            if (committed_counts[std::size_t(q)] != kTop) { kept = false; }
+        }
+        check(kept, "a committed call keeps every column's shortlist");
+        failures += committed.check(label + " committed", stream);
+    }
+
+    // The next round clears its flags before submitting, then resolves without an overflow.
+    round_flags.fill(0);
+    sequence.append(1, stream);
+    const std::vector<std::int32_t> anchor(selected.begin(), selected.begin() + kTop);
+    sequence.set_selection(1, anchor, std::vector<std::int32_t>(1, kTop), stream);
+    sequence.resolve(1, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto next = from_device<std::int32_t>(layer.map.control, 16);
+    check(next[3] == 0, "the overflow word is cleared on the next resolve");
+    check(from_device<std::int32_t>(round_flags.p, 1)[0] == 0,
+          "a clean round leaves the device round flag clear");
+
+    // An image restore replaces the host pages at the same logical positions. Start from
+    // the populated map above; the next resolve has to fetch even the old shortlist again.
+    ops::kv_stream_reset(layer.map, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto reset_table = from_device<std::int32_t>(layer.map.table, std::size_t(layer.blocks));
+    const auto reset_slots = from_device<std::int32_t>(layer.map.slot_block, std::size_t(slots));
+    const auto is_free = [](std::int32_t entry) { return entry == -1; };
+    check(std::all_of(reset_table.begin(), reset_table.end(), is_free), "reset evicts every block");
+    check(std::all_of(reset_slots.begin(), reset_slots.end(), is_free), "reset frees every slot");
+    for (std::size_t i = 0; i < layer.host.size(); ++i) {
+        std::memset(layer.host[i]->data(), 0x3c, row_bytes(layer.specs[i]) * kPage * kKvHeads);
+    }
+    sequence.resolve(1, stream);
+    failures += layer.check(label + " after host page replacement", stream);
+    const auto restored = from_device<std::int32_t>(layer.map.table, std::size_t(layer.blocks));
+    for (const auto block : anchor) { check(restored[block] >= 0, "restored block is resident"); }
+
+    std::cout << label << ": need=" << control[10] << " placed=" << control[11]
+              << " must_keep=" << control[12] << " kept=" << control[13] << '\n';
     CUDA_CHECK(cudaStreamDestroy(stream));
     return failures;
 }
@@ -694,6 +851,14 @@ int run_limited(KvCacheStorage storage, std::uint32_t seed) {
 } // namespace
 
 int main() {
+    // The one-column floor shared by startup planning and kv_stream_resolve: one query's
+    // selection plus the blocks the call writes (its own incomplete block is one of them), not
+    // the disjoint union of every column.
+    static_assert(ops::kv_stream_single_column_slots(2048, 4) == 2050);
+    static_assert(ops::kv_stream_single_column_slots(512, 16) == 517);
+    static_assert(ops::kv_stream_single_column_slots(512, 1) == ops::kv_stream_minimum_slots(1));
+    static_assert(ops::kv_stream_single_column_slots(2048, 4) <
+                  ops::kv_stream_minimum_slots(4, 2049));
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
@@ -710,6 +875,10 @@ int main() {
         // Single steps and KV-only calls, each replayed from its own captured graph.
         {"graph-kv", 20000, ops::kv_stream_minimum_slots(4), 9000, 120, {1}, false, false, true,
          true},
+        // A raised selection budget: every query holds 1024 selected blocks, so the pool must
+        // hold width * 1025 slots and the resolve's stride follows the selection's own width.
+        {"budget", 26000, ops::kv_stream_minimum_slots(1, 1024 + 1), 24000, 120, {1}, false, false,
+         false, 1024},
     };
     int failures = 0;
     std::uint32_t seed = 7300;
@@ -745,6 +914,7 @@ int main() {
         failures += run_shared(storage, seed++, 4, ops::kv_stream_minimum_slots(4), {1, 2, 3, 4});
         failures += run_shared(storage, seed++, 4, 3 * ops::kv_stream_minimum_slots(4), {1, 4});
     }
+    failures += run_overflow_fallback(KvCacheStorage::BFloat16, seed++);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_stream\n";
     return failures == 0 ? 0 : 1;
 }

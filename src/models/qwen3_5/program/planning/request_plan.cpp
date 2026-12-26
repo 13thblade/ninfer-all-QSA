@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/planning/rebuild_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/context_work.h"
+#include "models/qwen3_5/program/prefix/qsa_continuation.h"
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -232,15 +233,16 @@ detail::PhysicalResources positive_difference(detail::PhysicalResources value,
 
 KVEntitlementShape ProgramImpl::kv_entitlement_shape() const noexcept {
     return KVEntitlementShape{
-        .capacity = capacity, .draft_window = draft_window, .backend = speculative_backend};
+        .capacity = capacity, .draft_window = draft_window, .backend = speculative_backend,
+        .verify_tail_tokens = qsa_indexer_state && speculative_backend == SpeculativeBackend::Mtp
+                                  ? widest_verify_window() : 0U};
 }
 
 std::uint32_t ProgramImpl::concurrent_output_budget(std::uint32_t prompt_tokens) const noexcept {
     // A Device KV lease holds a bounded window of the output, not the whole budget, so lanes do
     // not compete for the pool up front: the remaining context stays the budget.
     if (context_cache.kv_lease_growth.value_or(false)) {
-        return prompt_tokens == 0 || prompt_tokens > capacity ? 0U
-                                                              : capacity - prompt_tokens + 1U;
+        return context_output_budget(kv_entitlement_shape(), prompt_tokens);
     }
     // Each lane's fair share of every pool admission reserves from, at the pools' fixed physical
     // extent: an overlay Vision window's transient loan is not a reason to shrink the budget.
@@ -280,10 +282,64 @@ std::uint32_t shared_token_prefix(std::span<const TokenId> prompt, std::span<con
 
 } // namespace
 
+void ProgramImpl::qsa_trace_admission(const PreparedPromptData& prompt) {
+    // Reads the lanes' own records (advanced where the KV frontier moves), not the checkpoint
+    // catalog: the streamed tier grows no catalogued continuation, so a diagnostic built on one
+    // could only ever report zero. Each lane is asked through the same qsa_choose_reuse the
+    // admission uses, and the best answer is reported -- per lane, because a live or anchor
+    // resume can only come from the lane that owns the KV planes.
+    if (!qsa_live_continuation() || !qsa_reuse_trace_enabled()) { return; }
+    std::uint32_t scanned    = 0;
+    std::uint32_t max_held   = 0;
+    std::uint32_t best_lane  = 0;
+    std::uint32_t best_live  = 0;
+    std::uint32_t best_anchor = 0;
+    std::uint32_t best_store  = 0;
+    bool from_store           = false;
+    std::uint32_t best_tokens = 0;
+    std::uint32_t best_kind   = 0;
+    for (std::size_t lane = 0; lane < qsa_lane_prefix.size() && lane < lane_epochs.size(); ++lane) {
+        const LanePrefixRecord& record = qsa_lane_prefix[lane];
+        if (record.epoch == 0 || record.epoch != lane_epochs[lane] || record.held.empty()) {
+            continue;
+        }
+        ++scanned;
+        max_held = std::max(max_held, record.held.position);
+        const QsaReuseChoice choice =
+            qsa_choose_reuse(record, lane_epochs[lane], qsa_retention_view(static_cast<std::uint32_t>(lane)),
+                             qsa_store_.get(), prompt.token_ids,
+                             prompt.block_extras);
+        if (choice.tokens > best_tokens) {
+            best_tokens = choice.tokens;
+            best_lane   = static_cast<std::uint32_t>(lane);
+            best_live   = choice.live;
+            best_anchor = choice.anchored;
+            best_store  = choice.stored;
+            from_store  = choice.from_store;
+            best_kind   = choice.path_kind;
+        }
+    }
+    const char* chosen = from_store ? "store"
+                                     : (best_kind == 1 ? "turn_closure"
+                                                       : (best_tokens != 0 ? "endpoint" : "root"));
+    qsa_reuse_trace(best_lane, best_live, best_anchor, best_store, chosen, scanned, max_held);
+}
+
 std::uint32_t ProgramImpl::matched_prefix_tokens(const ContinuationHandle& owner,
                                                  const PreparedPromptData& prompt) const {
     if (!valid_continuation(owner)) { return 0; }
-    const SequenceState& sequence = continuation_states[ContractAccess::index(owner)];
+    const std::uint32_t index = ContractAccess::index(owner);
+    // --qwen38-27b-qsa (Legacy cache): each lane's indexer planes and pinned KV copy are
+    // carried by that lane, not by the Legacy StateImage, so a continuation is only resumable
+    // while it still owns the lane the engine will admit it to (the lowest free one): any
+    // sequence admitted to the lane since repooled its planes from block zero. Under the
+    // hybrid cache the image carries the QSA region and a restore lands it in the
+    // destination lane, so the resume is self-contained and needs no such gate.
+    if (qsa_indexer_state.has_value() && !qsa_cache_carries_indexer_state() &&
+        !owns_qsa_lane(lowest_free_lane(), index, continuation_slots[index].generation)) {
+        return 0;
+    }
+    const SequenceState& sequence = continuation_states[index];
     const std::uint32_t tokens    = shared_token_prefix(prompt.token_ids, sequence.ledger);
     // Same tokens are not the same history when an earlier turn re-rendered (a stripped
     // reasoning block, media at another place): the identity chain has to agree as well.
@@ -348,7 +404,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     base->summary.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids.size());
     base->summary.requested_output_tokens = options.requested_output_tokens;
     const std::uint32_t capacity_output =
-        capacity - base->summary.prompt_tokens + static_cast<std::uint32_t>(1);
+        context_output_budget(kv_entitlement_shape(), base->summary.prompt_tokens);
     base->summary.effective_output_tokens =
         std::min(options.requested_output_tokens, capacity_output);
     base->summary.effective_limit_reason = options.requested_output_tokens <= capacity_output
@@ -456,6 +512,14 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                 std::min(capacity, base->summary.prompt_tokens + backend_window_tokens - 1U));
         }
     }
+    // QSA streamed tier: the Device text address space is bookkeeping -- the pinned host planes
+    // hold the authority, the dense prefill reads the shared staging layer and a decode reads the
+    // lane's resident pool -- so it covers only the stream window, never a prompt's whole history.
+    // A history-sized entitlement would take the one shared staging pool once per lane.
+    if (text_stream_window_pages != 0) {
+        base->text_kv_page_entitlement =
+            std::min(base->text_kv_page_entitlement, text_stream_window_pages);
+    }
     detail::PhysicalDeviceResources root_active{
         .active_lanes     = 1,
         .state_slots      = 1U,
@@ -513,7 +577,12 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         base->prefix_digests.assign(prompt);
         base->prefix_identity_tag = capture_identity_tag();
     }
-    if (options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled) {
+    // --qwen38-27b-qsa takes no captures: every one of them is a StateImage at a frontier the
+    // lane's indexer planes cannot rewind to, so a resume from it would score the history with
+    // another sequence's blocks. The endpoint the catalog keeps is the one the continuation's
+    // own lane still covers (matched_prefix_tokens).
+    if (options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled &&
+        !qsa_indexer_state.has_value()) {
         const auto add_capture = [&](std::uint32_t frontier, std::uint32_t input_order,
                                      std::optional<RewriteCheckpointKind> rewrite, bool shared,
                                      bool long_anchor, SharedCandidateEvidence evidence) {
@@ -633,6 +702,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         runtime_support::include_rebuild_boundary(base->root_rebuild_tail_begin, frontier,
                                                   base->summary.prompt_tokens);
     }
+    qsa_trace_admission(prompt);
     return RequestBasePlan(std::move(base));
 }
 
@@ -707,6 +777,14 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                                                      ? runtime::PrivateSourceMode::Retain
                                                      : runtime::PrivateSourceMode::ConsumeToActive;
         if (!base.allow_prefix_reuse || !prompt.identity.reusable) { return std::nullopt; }
+        // --qwen38-27b-qsa: only the resident endpoint is resumable. An anchor or a rewrite
+        // checkpoint sits below the frontier the shared indexer planes have already passed, and
+        // the planes cannot be rewound to it (the engine plans no such checkpoint for the
+        // sparse branch; this guards the plan if one ever appears).
+        if (qsa_indexer_state.has_value() &&
+            selected.kind != runtime::CheckpointKind::SessionEndpoint) {
+            return std::nullopt;
+        }
         if (selected.kind == runtime::CheckpointKind::SessionEndpoint) {
             if (selected.ordinal != 0) {
                 throw std::logic_error("private endpoint checkpoint ordinal is invalid");
@@ -799,11 +877,15 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     }
 
     const std::optional<RewriteCheckpointSpec>& desired = base.rewrite_checkpoint;
+    // --qwen38-27b-qsa: a rewrite checkpoint restore rewinds the state below the frontier the
+    // shared indexer planes already cover, and the plan captures no replacement checkpoint for
+    // it, so the requested rewrite boundary is dropped rather than planned.
+    const bool wants_rewrite = desired.has_value() && !qsa_indexer_state.has_value();
     const bool can_retain_rewrite =
-        desired && source != nullptr &&
+        wants_rewrite && source != nullptr &&
         plan->source_mode == runtime::PrivateSourceMode::ConsumeToActive &&
         can_retain_rewrite_checkpoint(prompt, *desired, *source, plan->reuse, plan->reuse_base);
-    if (!base.summary.publish_continuation || !desired) {
+    if (!base.summary.publish_continuation || !desired || !wants_rewrite) {
         plan->rewrite_disposition = RewriteCheckpointDisposition::DropOptional;
     } else if (can_retain_rewrite) {
         plan->rewrite_disposition = RewriteCheckpointDisposition::RetainExisting;

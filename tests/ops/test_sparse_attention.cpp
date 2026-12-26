@@ -16,6 +16,7 @@
 #include "ninfer/ops/rmsnorm_rope.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/sparse_attention.h"
+#include "ninfer/ops/qsa_budget.h"
 #include "ops/common/device_route.h"
 #include "ops/kv_bf16p_host.h"
 #include "ops/kv_cache_e8_root_host.h"
@@ -209,7 +210,8 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
 // Qwen4-35B-A3B's two, 6 for dense Qwen4's four. Fewer `kv_heads` than the layer's are a tensor-parallel share with their query heads.
 int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed,
         int kv_heads = kKvHeads, int group = kQHeads / kKvHeads, bool streamed = false,
-        bool packed = false) {
+        bool packed = false, int top = ops::kQsaTopBlocksDefault) {
+    require_test(top >= 1 && top <= ops::kQsaTopBlocksMax, "budget out of range");
     const int q_heads = group * kv_heads;
     // Native half and bf16p also go through append, but neither rotates keys.
     const bool append_cache = storage != KvCacheStorage::BFloat16;
@@ -350,18 +352,18 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     }
 
     // Selections: every block when there are at most 512, else 512 distinct random ones.
-    std::vector<int> selected(static_cast<std::size_t>(kTop) * tokens, -1), counts(tokens);
+    std::vector<int> selected(static_cast<std::size_t>(top) * tokens, -1), counts(tokens);
     for (int t = 0; t < tokens; ++t) {
         const int blocks = (first_position + t + 1) / 4;
         std::vector<int> all(blocks);
         std::iota(all.begin(), all.end(), 0);
-        if (blocks > kTop) {
+        if (blocks > top) {
             std::shuffle(all.begin(), all.end(), random);
-            all.resize(kTop);
+            all.resize(top);
             std::sort(all.begin(), all.end());
         }
         counts[t] = static_cast<int>(all.size());
-        std::copy(all.begin(), all.end(), selected.begin() + static_cast<std::ptrdiff_t>(t) * kTop);
+        std::copy(all.begin(), all.end(), selected.begin() + static_cast<std::ptrdiff_t>(t) * top);
     }
     const float scale = 1.0f / 16.0f;
     std::vector<double> expected(q.size());
@@ -369,7 +371,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
         const int p = first_position + t, tail = (p + 1) / 4 * 4;
         std::vector<int> positions;
         for (int i = 0; i < counts[t]; ++i)
-            for (int j = 0; j < 4; ++j) positions.push_back(selected[static_cast<std::size_t>(t) * kTop + i] * 4 + j);
+            for (int j = 0; j < 4; ++j) positions.push_back(selected[static_cast<std::size_t>(t) * top + i] * 4 + j);
         for (int j = tail; j <= p; ++j) positions.push_back(j);
         for (int h = 0; h < q_heads; ++h) {
             const int kv = h / group;
@@ -439,13 +441,13 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     d_counts.copy_from_host(counts.data(), d_counts.bytes());
     Tensor t_q(d_q.data(), DType::BF16, {kDim, q_heads, tokens});
     Tensor t_out(d_out.data(), DType::BF16, {kDim, q_heads, tokens});
-    Tensor t_selected(d_selected.data(), DType::I32, {kTop, tokens});
+    Tensor t_selected(d_selected.data(), DType::I32, {top, tokens});
     Tensor t_counts(d_counts.data(), DType::I32, {tokens});
     const Tensor t_first(d_first.data(), DType::I32, {1});
-    WorkspaceArena workspace(ops::sparse_softmax_attention_workspace_bytes(tokens));
+    WorkspaceArena workspace(ops::sparse_softmax_attention_workspace_bytes(tokens, storage, top));
     const auto attend = [&] {
         ops::sparse_softmax_attention(t_q, t_first, t_selected, t_counts, cache, scale, workspace,
-                                      t_out, nullptr);
+                                      t_out, nullptr, ops::AttentionGate{}, top);
         cuda_synchronize();
     };
     std::vector<std::uint16_t> scalar;
@@ -693,6 +695,24 @@ int main() {
             }
         }
     }
+
+    // QSA-27B's geometry (24 over 4) and variable selection budgets (SIMT path for non-512 widths).
+    for (const KvCacheStorage storage : {KvCacheStorage::BFloat16, KvCacheStorage::Nvfp4Group16,
+                                        KvCacheStorage::RotatedE8RootKeyInt4Value}) {
+        failures += run(storage, 0, 1, 9200u, 4, 6);
+        failures += run(storage, 5, 4, 9201u, 4, 6);
+        failures += run(storage, 2047, 9, 9202u, 4, 6);
+        failures += run(storage, 4096, 3, 9203u, 4, 6);
+        failures += run(storage, 6001, 8, 9204u, 4, 6);
+        failures += run(storage, 2047, 9, 9205u, 1, 6);
+        failures += run(storage, 6001, 8, 9206u, 1, 6);
+    }
+    failures += run(KvCacheStorage::BFloat16, 6001, 24, 9250u, 4, 6, false, false, 1024);
+    failures += run(KvCacheStorage::BFloat16, 6001, 24, 9251u, kKvHeads, 12, false, false, 1024);
+    failures += run(KvCacheStorage::BFloat16, 5, 4, 9110u, 4, 6, false, false, 1024);
+    failures += run(KvCacheStorage::BFloat16, 9000, 1, 9111u, kKvHeads, 12, false, false, 1024);
+    failures += run(KvCacheStorage::BFloat16, 9000, 1, 9112u, kKvHeads, 12, false, false,
+                    ops::kQsaTopBlocksMax);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " sparse_softmax_attention\n";
     return failures == 0 ? 0 : 1;
 }

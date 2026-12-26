@@ -123,6 +123,20 @@ StartResult ProgramImpl::start_request(MaterializationTransaction& transaction) 
         active_continuations[lane]             = *continuation_index;
         SequenceState& sequence                = continuation_states[*continuation_index];
         sequence.lane                          = lane;
+        if (qsa_indexer_state.has_value()) {
+            // A resume from a prefix reads the assigned lane's QSA planes, so it may only land
+            // on a lane that still holds this continuation's own state: the gate in
+            // matched_prefix_tokens steers it there, and this is the backstop.
+            const std::uint64_t generation = continuation_slots[*continuation_index].generation;
+            if (details.reuse != ReusePath::Root &&
+                !owns_qsa_lane(lane, *continuation_index, generation)) {
+                throw std::logic_error(
+                    "QSA continuation resumed from a prefix on a lane that does not hold "
+                    "its indexer state");
+            }
+            qsa_lane_owner[lane]      = *continuation_index;
+            qsa_lane_generation[lane] = generation;
+        }
         transaction.root_continuation_index.reset();
         start_sequence(lane, sequence, transaction);
         credit_active_ownership_transfers(baseline);
@@ -388,7 +402,8 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     {device, parameters, work, state_images->linear(0),
                      replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
                      proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-                     mtp_attention_window, experts.get(), steering.get()},
+                     qsa_prefill, mtp_attention_window, experts.get(), steering.get(),
+                     qsa_indexer_state ? &*qsa_indexer_state : nullptr},
                     text_kv_view(sequence),
                     mtp_kv_view(sequence),
                     decoder->text_kv,
@@ -401,8 +416,13 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     selectors.destination,
                     0,
                     sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend)
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
                                          : 0};
                 schedule_state.rope_delta = sequence.rope_delta;
+=======
+                                         : 0,
+                    sequence.lane};
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
                 mark_workspace_usage(speculative_backend == SpeculativeBackend::Mtp
                                          ? workspace_plan.mtp_prefill
                                          : workspace_plan.text_prefill);
@@ -662,6 +682,19 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
         invalidate_lane(lane);
         advance_resource_revision();
         out.status = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
+    if (qsa_live_continuation()) {
+        // QSA streamed tier: the store replaces the catalog. The lane keeps its live state and
+        // its prompt-end snapshot (settled inside qsa_finish_lane), so nothing is published.
+        out.timings     = request.timings;
+        out.speculative = std::move(request.speculative_stats);
+        const bool consistent =
+            (request.lifecycle == Lifecycle::Active || request.lifecycle == Lifecycle::Finishable) &&
+            !state.state.fork_pending;
+        if (!qsa_finish_lane(state, request, lane, consistent)) { return out; }
+        out.disposition = runtime::FinishDisposition::Released;
+        out.status      = runtime::ConsumeStatus::Consumed;
         return out;
     }
     if (!request.publish_continuation) {
@@ -996,6 +1029,17 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
         out.status = runtime::ConsumeStatus::Consumed;
         return out;
     }
+    if (qsa_live_continuation()) {
+        // A cancelled sequence's state may not describe its frontier, so nothing is retained:
+        // `clear_lane_strict` releases the lane's record and its retained slots with the tenure.
+        out.timings     = request.timings;
+        out.speculative = std::move(request.speculative_stats);
+        if (!clear_lane_strict(state, request)) { return out; }
+        invalidate_lane(lane);
+        advance_resource_revision();
+        out.status = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
     if (salvage_continuation(state, request, lane, continuation_index, out) ||
         retain_prefill_progress(state, request, lane, continuation_index, out)) {
         out.status = runtime::ConsumeStatus::Consumed;
@@ -1099,6 +1143,9 @@ ReleaseResult ProgramImpl::release_shared_prefix(SharedPrefixHandle&& handle) no
 std::optional<qwen3_5::PhysicalUsageSnapshot>
 ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
     pending_transaction_.reset();
+    // A streamed-tier reservation that never got its publication step is dropped here with the
+    // rest: its sequence is released by the continuation sweep below.
+    qsa_pending_published_.reset();
     if (auto* transaction = std::get_if<ActiveCaptureTransaction>(&context_transaction_)) {
         if (transaction->transfer_submitted) { synchronize_transfer_streams(); }
         abort_active_capture(*transaction);

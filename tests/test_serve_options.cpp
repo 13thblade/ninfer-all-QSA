@@ -383,18 +383,72 @@ int main() {
                           parse({"ninfer-serve", "model.ninfer", "--kv-resident", "8192"})
                                   .kv_resident_positions == 8192U &&
                           parse({"ninfer-serve", "model.ninfer", "--kv-resident", "all"})
+                                  .kv_resident_positions == 0U &&
+                          parse({"ninfer-serve", "model.ninfer", "--kv-resident", "0"})
                                   .kv_resident_positions == 0U,
                       "server did not preserve --kv-resident");
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     failures += check(
         parse({"ninfer-serve", "model.ninfer", "--kv-page-budget", "150"}).kv_page_budget_mib ==
                 150 &&
             parse({"ninfer-serve", "model.ninfer"}).kv_page_budget_mib == 0,
         "Inkling KV pages must be opt-in");
     for (const auto* value : {"0", "nan", "auto1"}) {
+=======
+    for (const auto* value : {"nan", "auto1"}) {
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--kv-resident", value}); }
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid --kv-resident");
+    }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).qsa_top_blocks &&
+                           parse({"ninfer-serve", "model.ninfer", "--qsa-top-blocks", "1"})
+                                   .qsa_top_blocks == 1U &&
+                           parse({"ninfer-serve", "model.ninfer", "--qsa-top-blocks", "512"})
+                                   .qsa_top_blocks == 512U &&
+                           parse({"ninfer-serve", "model.ninfer", "--qsa-top-blocks", "5003"})
+                                   .qsa_top_blocks == 5003U &&
+                           parse({"ninfer-serve", "model.ninfer", "--qsa-top-blocks", "8192"})
+                                   .qsa_top_blocks == 8192U &&
+                           parse({"ninfer-serve", "model.ninfer", "--qsa-top-blocks", "65536"})
+                                   .qsa_top_blocks == 65536U &&
+                           parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                 "--qsa-top-blocks", "4096", "--kv-resident", "16384"})
+                                   .qsa_top_blocks == 4096U,
+                       "server did not preserve --qsa-top-blocks");
+    for (const auto* value : {"65537", "262144", "8192x", ""}) {
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--qsa-top-blocks", value}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid --qsa-top-blocks");
+    }
+    {
+        // QSA keeps the hybrid prefix cache: the checkpoint catalog has no candidate that could
+        // rebuild a sparse session, so naming both is an error rather than a silent fallback.
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                         "--use-original-prefix-caching"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected,
+                          "server combined --qwen38-27b-qsa with --use-original-prefix-caching");
+    }
+    {
+        // QSA runs the streamed store only for an actual streaming window. `--kv-resident all`/`0`
+        // keep every position resident and run the shared hybrid prefix cache (device-resident);
+        // routing them into ContextCacheMode::Qsa left no streamed planes and aborted every
+        // request. A positive window is the only value that selects the store.
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                 "--kv-resident", "all"})
+                              .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                    "--kv-resident", "0"})
+                                  .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                    "--kv-resident", "16384"})
+                                  .context_cache.mode == ninfer::ContextCacheMode::Qsa,
+                          "QSA --kv-resident all/0 must run hybrid, a positive window the store");
     }
     // --loop-kv: per-pass (lossless) by default, each lossy mode reaching the Engine.
     failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer"})).loop_kv ==

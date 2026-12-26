@@ -24,6 +24,7 @@
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/expert_admission.h"
+#include "ninfer/ops/qsa_budget.h"
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
@@ -132,6 +133,16 @@ void validate_options(const EngineOptions& options) {
             "Engine cuda_graph_allowance_bytes requires CUDA graphs to be enabled");
     }
     if (options.kv_host_tier.enabled()) {
+        // The sparse branch's streamed KV already owns the host memory budget: its pinned copy is
+        // the authoritative layer, and a wide prefill stages the whole history through one
+        // device layer. A tier would back that same pool's tail pages in host RAM, turning the
+        // staging copy's sequential reads into per-page bus reads, so the two cannot be planned
+        // together.
+        if (options.qwen38_27b_qsa) {
+            throw std::invalid_argument(
+                "--kv-host-mib excludes --qwen38-27b-qsa: the sparse branch streams its KV "
+                "through a device staging layer whose pages the tier would move to host memory");
+        }
         // One device's arena; host-memory pages the device reads in place; and pinned host
         // memory that host or disk experts would compete for.
         if (options.devices.size() > 1 || options.tensor_parallel) {
@@ -161,6 +172,12 @@ void validate_options(const EngineOptions& options) {
         (options.rope_yarn || options.rope_yarn_factor > 1.0F)) {
         throw std::invalid_argument(
             "Engine rope_scaling_factor excludes rope_yarn and rope_yarn_factor");
+    }
+    // --qsa-top-blocks: a block count within the ops' cap; no token conversion here.
+    constexpr std::uint32_t kQsaMaxBlocks = static_cast<std::uint32_t>(ops::kQsaTopBlocksMax);
+    if (options.qsa_top_blocks > kQsaMaxBlocks) {
+        throw std::invalid_argument("Engine qsa_top_blocks must be at most " +
+                                    std::to_string(kQsaMaxBlocks));
     }
 }
 
@@ -450,9 +467,112 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         throw std::invalid_argument(
             "direct grafts are held in the context cache, which is disabled");
     }
-    if (cache.enabled && cache.mode == ContextCacheMode::Hybrid && direct_grafts != 0) {
-        // A direct graft lives in a pinned Legacy shared-prefix slot; the hybrid tree has none.
+    if (cache.enabled && cache.mode != ContextCacheMode::Legacy && direct_grafts != 0) {
+        // A direct graft lives in a pinned Legacy shared-prefix slot; neither the hybrid tree nor
+        // the streamed tier keeps one.
         throw std::invalid_argument("direct grafts require the legacy context cache");
+    }
+    if (options.qwen38_27b_qsa && cache.enabled && cache.mode == ContextCacheMode::Legacy) {
+        // The sparse branch keeps its per-layer indexer planes per lane, and under
+        // --kv-resident the authoritative pinned KV copy, in per-Program state that the
+        // Legacy StateImage does not carry. A catalogued continuation can therefore resume
+        // only while it still owns the lane admission will give it (the lowest free one):
+        // one conversation's own next turn, which is the reuse that matters (a prompt that
+        // only grows) and the only one the lane's planes can support without being repooled.
+        // Keep exactly that much of the catalog:
+        //  - one Device checkpoint slot, no Host or disk tier: a spilled continuation would come
+        //    back beside a lane another sequence has since repooled;
+        //  - no anchors and no shared prefixes: every one of them restores a state image at a
+        //    frontier the lane's planes have already passed;
+        //  - no stop-string hold images, for the same reason (a hold rewinds the state).
+        // Under the hybrid cache the indexer planes ride in the StateImage (pooled keys, live
+        // tail, tail axes), so a snapshot carries the QSA state out and a resume lands it back;
+        // that shape falls through to the generic hybrid normalization below.
+        if (cache.host_cache_budget_bytes || cache.host_cache_auto) {
+            throw std::invalid_argument(
+                "the QSA sparse branch cannot spill its one conversation to a Host cache: the "
+                "indexer planes stay in Device scratch");
+        }
+        if ((cache.device_state_slots && *cache.device_state_slots > 1) ||
+            (cache.max_private_continuations && *cache.max_private_continuations != 1) ||
+            (cache.max_shared_prefixes && *cache.max_shared_prefixes != 0) ||
+            (cache.max_long_anchors_per_continuation &&
+             *cache.max_long_anchors_per_continuation != 0)) {
+            throw std::invalid_argument(
+                "the QSA sparse branch retains one conversation beside its indexer scratch: the "
+                "context cache accepts one Device state slot, one private continuation, no "
+                "shared prefixes and no long anchors");
+        }
+        cache.device_state_slots                = 1;
+        cache.max_private_continuations         = 1;
+        cache.max_shared_prefixes               = 0;
+        cache.max_long_anchors_per_continuation = 0;
+        cache.host_state_slots                  = 0;
+        cache.host_kv_capacity_bytes            = 0;
+        cache.max_cache_markers_per_request     = 0;
+        cache.disk_kv_path.clear();
+        cache.disk_kv_restore       = false;
+        cache.disk_kv_directstorage = false;
+        cache.rolling_retention            = false;
+        cache.release_diverged_checkpoints = false;
+        cache.thorough_admission_search    = false;
+        cache.recency_eviction             = false;
+        cache.value_aware_demote           = false;
+        cache.kv_lease_growth              = false;
+        cache.automatic_long_anchors       = false;
+        cache.branch_anchors               = false;
+        cache.endpoint_anchors             = false;
+        cache.progress_anchor_tokens       = 0;
+        cache.stop_hold_images             = false;
+        return options;
+    }
+    if (cache.enabled && cache.mode == ContextCacheMode::Qsa) {
+        // The streamed tier keeps its own image store: the Host budget sizes that store (a lane's
+        // KV planes plus the state image), not a Legacy Host KV tier, so the Legacy capacity
+        // options stay rejected. Policies that would need a catalog are rejected only when asked
+        // for; the two that default on (endpoint and progress anchors) are catalog features and
+        // are turned off here, exactly as the hybrid branch does.
+        if ((cache.max_shared_prefixes && *cache.max_shared_prefixes != 0) ||
+            (cache.max_long_anchors_per_continuation &&
+             *cache.max_long_anchors_per_continuation != 0)) {
+            throw std::invalid_argument(
+                "the QSA streamed tier keeps no shared prefixes and no long anchors: its images "
+                "are one lane's exact token prefix");
+        }
+        if (cache.rolling_retention || cache.release_diverged_checkpoints ||
+            cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote ||
+            cache.automatic_long_anchors || cache.branch_anchors || !cache.disk_kv_path.empty()) {
+            throw std::invalid_argument(
+                "the QSA streamed tier does not accept Legacy cache policies (rolling retention, "
+                "diverged-checkpoint release, thorough admission search, recency eviction, "
+                "value-aware demotion, automatic long anchors, branch anchors, disk tier)");
+        }
+        cache.host_state_slots       = 0;
+        cache.host_kv_capacity_bytes = 0;
+        cache.max_shared_prefixes    = 0;
+        cache.max_long_anchors_per_continuation = 0;
+        cache.max_cache_markers_per_request     = 0;
+        cache.stop_hold_images                  = false;
+        cache.endpoint_anchors                  = false;
+        cache.progress_anchor_tokens            = 0;
+        // The private catalog is bookkeeping on this tier -- one continuation per lane, the
+        // resume itself comes from the lane's retention or the store -- but the Program still
+        // binds a sequence to a catalog slot and sizes its KV address space from the count, so
+        // it has to be as wide as the lanes (the hybrid branch keeps the same shape).
+        cache.max_private_continuations = concurrency;
+        // One extra StateImage per lane: the sequence in flight holds one, and the lane keeps its
+        // prompt-end snapshot in the other (the live state is the same slot the sequence holds,
+        // adopted by the next turn). Two per lane, so the pool is C + C.
+        if (cache.device_state_slots && *cache.device_state_slots < concurrency) {
+            throw std::invalid_argument(
+                "the QSA streamed tier keeps one state image per lane for its prompt-end "
+                "snapshot: --device-state-slots cannot be below --max-concurrency");
+        }
+        cache.device_state_slots = cache.device_state_slots.value_or(concurrency);
+        // `--host-cache-mib auto` has no streamed-tier model yet: without an explicit budget the
+        // store stays absent and the tier admits roots only, which is the pre-store shape.
+        if (cache.host_cache_auto) { cache.host_cache_budget_bytes.reset(); }
+        return options;
     }
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
         if (cache.device_state_slots || cache.max_private_continuations ||
@@ -608,7 +728,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
 
 ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
                              const EngineOptions& options)
-    : model(std::move(source)), parameters(*model),
+    : model(std::move(source)), parameters(*model, options.qsa_top_blocks),
       steering(load_engine_steering(options, model->config().text)),
       frontend(models::qwen3_5::make_frontend(
           model->resources(),
@@ -1196,6 +1316,42 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             plan_sequences();
         }
     };
+    // --qwen38-27b-qsa: each lane carries its own KV pages and indexer planes beside its
+    // stream state, so a multi-lane request multiplies the per-lane cost. The generic
+    // resolver's failure hint only names --kv-capacity and --max-context, so when the
+    // explicit window cannot be held on every lane, reject earlier with the lane levers
+    // named (plan: an actionable refusal, not a generic OOM).
+    if (options.qwen38_27b_qsa && options.max_concurrency > 1 &&
+        options.kv_capacity.mode == KvCapacityMode::Explicit) {
+        const auto extra_free = std::span<const std::size_t>(free_by_rank).subspan(1);
+        const auto& base       = planner->capacity_curve();
+        SequenceCapacityCurve fitted = base;
+        if (base.state_slots_automatic && base.bytes_per_state_slot != 0) {
+            // Default slots yield to the capacity, as resolve_kv_capacity would do.
+            while (fitted.state_slots > base.minimum_state_slots &&
+                   !kv_capacity_fits(options.kv_capacity, fitted, free_by_rank.front(),
+                                      extra_free)) {
+                fitted.state_slots -= 1;
+                fitted.minimum_device_reservation_bytes -= base.bytes_per_state_slot;
+                for (auto& rank : fitted.extra_ranks) {
+                    rank.minimum_device_reservation_bytes -= rank.bytes_per_state_slot;
+                }
+            }
+        }
+        if (!kv_capacity_fits(options.kv_capacity, fitted, free_by_rank.front(), extra_free)) {
+            std::string hint = "lower --max-context, or lower --max-concurrency";
+            if (!options.kv_resident_positions.has_value()) {
+                hint += ", or add --kv-resident to move each lane's KV copy from device "
+                        "memory to pinned host memory";
+            }
+            throw std::invalid_argument(
+                "the QSA sparse branch keeps each lane's KV pages and indexer planes beside "
+                "its stream state, and the explicit --max-context window does not fit " +
+                std::to_string(options.max_concurrency) +
+                " concurrent lanes after weights; " + hint);
+        }
+    }
+
     // KV host tier: the pool continues past the device into pinned host memory. Free memory is
     // raised by the tier's host bytes less what each KV plane may keep of its host pages on the
     // device (two partial granules at most), so a plan of M pages keeps no more than the device
@@ -1367,6 +1523,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // Publishing that shape to the options the Engine keeps — and to the frontend grid built
     // before the plan existed — keeps the reported options, the ResourceManager and the Program
     // on the same capacity instead of a silently divergent default.
+    if (!sequence.stream_warning().empty()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s",
+                           sequence.stream_warning().c_str());
+    }
     EngineOptions resolved = options;
     resolved.context_cache = sequence.context_cache_options();
     instance->frontend.publish_long_anchor_limit(

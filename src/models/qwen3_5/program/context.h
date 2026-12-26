@@ -44,11 +44,16 @@ struct ExecutionCore {
     StageRuntime* stages = nullptr;
     ops::RopeYarn rope_yarn;
     bool fast_prefill_kernel = false;
+    // --qsa-prefill: let the QSA sparse branch run prefill too; false keeps prefill dense.
+    bool qsa_prefill = false;
     MtpAttentionWindow mtp_attention_window;
     NativeExpertRuntime* experts = nullptr;
     // Null without LoRA adapters or control vectors.
     const SteeringView* steering = nullptr;
-    // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
+    // --qwen38-27b-qsa: the full-attention layers' indexer state; null without the flag.
+    qwen3_5::QsaIndexerState* qsa_indexer = nullptr;
+    // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead). Last so the
+    // sparse branch's call sites, which end at `qsa_indexer`, keep their positional initialisers.
     ExpertReadAhead* read_ahead = nullptr;
     // Null unless a narrow decode or verification pass reads its weights ahead (WeightReadAhead).
     WeightReadAhead* weight_ahead = nullptr;
@@ -89,6 +94,9 @@ struct PrefillContext {
     // state_destination_slot at every chunk, because a checkpoint may fork the destination slot
     // between chunks of one step and decode rounds rewrite the shared frame controls.
     std::int32_t dflash_kv_table_row = 0;
+    // The sequence's lane: the QSA sparse branch's per-lane indexer state, KV row and
+    // stream pool (0 otherwise).
+    std::uint32_t lane = 0;
     // Takes the per-model-layer events of a Host restore still landing, which the chunk's first
     // pass over the layer stack waits on; empty once taken or landed. The events are a view into
     // the landing batch, which the cache's next poll() frees, so each chunk function calls this
@@ -127,6 +135,14 @@ struct OrdinaryBatchContext {
     const qwen3_5::OrdinaryDecodeIngress& host_ingress;
     qwen3_5::OrdinaryDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    // --qwen38-27b-qsa: the sequence's row-bound execution view for the sparse branch's
+    // explicit KV append and attention; empty without the flag.
+    qwen3_5::PagedKVCacheView qsa_kv;
+    // --qwen38-27b-qsa: one row-bound execution view per batch row, in row order; empty
+    // without the flag.
+    std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views;
+    // --qwen38-27b-qsa: the lane of each batch row, in row order; empty without the flag.
+    std::span<const std::uint32_t> sequence_lanes;
     // Under MTP: its cache, where the MTP layer writes each row's KV at the round's position.
     const qwen3_5::PagedKVCache* mtp_cache = nullptr;
 };
@@ -139,6 +155,19 @@ struct MtpBatchContext {
     const qwen3_5::MtpDecodeIngress& host_ingress;
     qwen3_5::MtpDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    // --qwen38-27b-qsa: the one sequence's row-bound execution view, for the sparse
+    // branch's explicit KV append and attention during target verification.
+    qwen3_5::PagedKVCacheView qsa_kv;
+    // --qwen38-27b-qsa: one row-bound execution view per batch row, in row order; empty
+    // without the flag.
+    std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views;
+    // --qwen38-27b-qsa: the lane of each batch row, in row order; empty without the flag.
+    std::span<const std::uint32_t> sequence_lanes;
+    // --qwen38-27b-qsa --kv-resident: device I32 [lanes] set by this round's resolve kernels,
+    // and device U32 [rows] mapping batch rows to lanes. Null when streaming is off, in which
+    // case no verification round is ever degraded.
+    const std::int32_t*  qsa_round_flags = nullptr;
+    const std::uint32_t* qsa_row_lanes   = nullptr;
     // --gumbel-sampling: each row's proposals are draws under frame.draft_sampling at the keys of
     // the verification columns they fill; otherwise every proposal is the drafter's argmax.
     bool sampled_drafts = false;
@@ -193,6 +222,8 @@ struct TargetVerifyFrameView {
     Tensor licensed_counts;
     Tensor accepted_drafts;
     Tensor selected_hidden;
+    const std::int32_t* qsa_round_flags    = nullptr; // --kv-resident: device I32 [lanes]
+    const std::uint32_t* qsa_row_lanes     = nullptr; // --kv-resident: device U32 [rows]
     const GdnReplayRecords* replay_records = nullptr;
     const ops::SamplingConfig* sampling    = nullptr;
     DFlashFeatureSink* feature_sink        = nullptr;
@@ -202,7 +233,8 @@ struct TargetVerifyFrameView {
 void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          const ops::SamplingConfig* sampling,
                          const ops::SamplingConfig* draft_sampling, std::int32_t state_source_slot,
-                         std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent);
+                         std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent,
+                         std::uint32_t lane);
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           ops::CausalAttentionExecutionEnvelope envelope);

@@ -16,6 +16,7 @@
 #include "ninfer/ops/sparse_attention.h"
 
 #include "ninfer/ops/kv_stream.h"
+#include "ninfer/ops/qsa_budget.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
@@ -67,8 +68,12 @@ constexpr int kTile        = 32;
 constexpr int kRowStride   = kHeadDim + 2; // BF16 elements; 129 words per row spreads the banks
 constexpr int kSplitTokens    = 8;
 constexpr int kSplitPositions = 2 * kTile;
+[[nodiscard]] constexpr int split_count(std::int32_t top_blocks) noexcept {
+    return (kQsaBlockTokens * top_blocks + 3 + kSplitPositions - 1) / kSplitPositions;
+}
 constexpr int kMaxPositions   = 4 * kTopBlocks + 3; // the selected blocks and the query's own
-constexpr int kSplits         = (kMaxPositions + kSplitPositions - 1) / kSplitPositions;
+constexpr int kSplits         = split_count(kTopBlocks);
+static_assert(kSplits == (kMaxPositions + kSplitPositions - 1) / kSplitPositions);
 constexpr int kPartialFloats  = kHeadDim + 2; // unnormalised output, running max, running sum
 
 static_assert(kPagedKVPageSize == 1 << 6 && kKvStreamPageTokens == 1 << 2);
@@ -266,7 +271,7 @@ __global__ void __launch_bounds__(Group * 32)
                                                                           KvPlanes> cache,
                             const std::int32_t* __restrict__ block_table, float scale,
                             __nv_bfloat16* __restrict__ out, float* __restrict__ partial,
-                            int q_heads) {
+                            int q_heads, int top_blocks, int splits) {
     using Element = TileElement<Storage>;
     using Pair    = std::conditional_t<std::is_same_v<Element, __half>, __half2, __nv_bfloat162>;
     // bf16p rows decode to the BF16 a bf16 cache holds: neither quantized nor rotated.
@@ -310,7 +315,7 @@ __global__ void __launch_bounds__(Group * 32)
     const int count    = counts[t];
     const int tail_begin = (position + 1) / 4 * 4;
     const int total      = 4 * count + (position + 1 - tail_begin);
-    const int* blocks    = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    const int* blocks    = selected + static_cast<std::int64_t>(t) * top_blocks;
     const int begin      = Split ? static_cast<int>(blockIdx.z) * kSplitPositions : 0;
     const int end        = Split ? min(total, begin + kSplitPositions) : total;
 
@@ -506,7 +511,7 @@ __global__ void __launch_bounds__(Group * 32)
     if constexpr (Split) {
         float* slot =
             partial +
-            ((static_cast<std::int64_t>(t) * kSplits + blockIdx.z) * q_heads + q_head) *
+            ((static_cast<std::int64_t>(t) * splits + blockIdx.z) * q_heads + q_head) *
                 kPartialFloats;
 #pragma unroll
         for (int i = 0; i < 8; ++i) slot[lane * 8 + i] = acc[i];
@@ -982,6 +987,37 @@ __global__ void __launch_bounds__(kHeadDim)
     out[at] = gate != nullptr ? __float2bfloat16_rn(__bfloat162float(merged) * gated) : merged;
 }
 
+
+// Variable-budget merge (top_blocks != 512): sums over `splits` slots without compile-time arrays.
+template <int QHeads>
+__global__ void __launch_bounds__(kHeadDim)
+    sparse_attention_merge_dynamic_kernel(const float* __restrict__ partial,
+                                          const __nv_bfloat16* __restrict__ gate,
+                                          __nv_bfloat16* __restrict__ out, int splits) {
+    const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const float* first_split =
+        partial + (static_cast<std::int64_t>(t) * splits * QHeads + head) * kPartialFloats;
+    const std::int64_t kStride = static_cast<std::int64_t>(QHeads) * kPartialFloats;
+    const std::int64_t at      = (static_cast<std::int64_t>(t) * QHeads + head) * kHeadDim + d;
+    float maximum = -INFINITY;
+    for (int s = 0; s < splits; ++s) {
+        const float* slot = first_split + s * kStride;
+        if (slot[kHeadDim + 1] > 0.0f) { maximum = fmaxf(maximum, slot[kHeadDim]); }
+    }
+    float sum = 0.0f, value = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float* slot = first_split + s * kStride;
+        if (slot[kHeadDim + 1] > 0.0f) {
+            const float weight = __expf(slot[kHeadDim] - maximum);
+            sum += slot[kHeadDim + 1] * weight;
+            value += slot[d] * weight;
+        }
+    }
+    const __nv_bfloat16 merged = __float2bfloat16_rn(sum > 0.0f ? value / sum : 0.0f);
+    const float gated = gate != nullptr ? sigmoid(__bfloat162float(gate[at])) : 1.0f;
+    out[at] = gate != nullptr ? __float2bfloat16_rn(__bfloat162float(merged) * gated) : merged;
+}
+
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::invalid_argument(std::string("sparse_softmax_attention: ") + message);
@@ -1098,8 +1134,9 @@ template <int Group, KvCacheStorage Storage, int Shift>
 void launch_group(const __nv_bfloat16* q, const int* first, const int* selected, const int* counts,
                   const KvPlanes& planes, const std::int32_t* table, float scale,
                   std::int32_t tokens, float* partial, const AttentionGate& gate,
-                  __nv_bfloat16* out, cudaStream_t stream) {
+                  __nv_bfloat16* out, cudaStream_t stream, std::int32_t top_blocks) {
     const int q_heads = planes.heads * Group;
+    const int splits  = split_count(top_blocks);
     const bool split = partial != nullptr;
     std::string_view route;
     constexpr bool kPacked = Storage == KvCacheStorage::Int8Group64 ||
@@ -1113,7 +1150,7 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
         route = device_route_schedule(key, tokens);
     }
     if constexpr (Storage == KvCacheStorage::Int8Group64) {
-        if (!split && route != "scalar" && route != "packed" &&
+        if (top_blocks == kTopBlocks && !split && route != "scalar" && route != "packed" &&
             detail::byte_attention_faster(current_device_tier())) {
             detail::launch_byte_attention({.q           = q,
                                            .first       = first,
@@ -1134,21 +1171,22 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
             return;
         }
     }
-    if (!split && route != "scalar" && route != "packed" &&
+    if (top_blocks == kTopBlocks && !split && route != "scalar" && route != "packed" &&
         launch_tensor_cores<Group, Storage, Shift>(q, first, selected, counts, planes, table,
                                                    scale, tokens, out, stream)) {
         return;
     }
     auto simt = [&]<bool Packed>() {
         if (split) {
-            pdl::launch_arch(dim3(tokens, planes.heads, kSplits), Group * 32, 0, stream,
+            pdl::launch_arch(dim3(tokens, planes.heads, splits), Group * 32, 0, stream,
                              sparse_attention_kernel<Group, true, Storage, Shift, Packed>,
                              q, first, selected, counts, planes, table, scale, out, partial,
-                             q_heads);
+                             q_heads, top_blocks, splits);
         } else {
             sparse_attention_kernel<Group, false, Storage, Shift, Packed>
                 <<<dim3(tokens, planes.heads), Group * 32, 0, stream>>>(
-                    q, first, selected, counts, planes, table, scale, out, nullptr, q_heads);
+                    q, first, selected, counts, planes, table, scale, out, nullptr, q_heads,
+                    top_blocks, splits);
         }
     };
     if constexpr (kPacked) {
@@ -1170,9 +1208,22 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
                        : q_heads == 18 ? sparse_attention_merge_kernel<18>
                                        : sparse_attention_merge_kernel<kQueryHeads>;
     if (gate.ready != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, gate.ready)); }
-    pdl::launch_arch(dim3(tokens, q_heads), kHeadDim, 0, stream, merge,
-                     static_cast<const float*>(partial),
-                     static_cast<const __nv_bfloat16*>(gate.data), out);
+    if (top_blocks == kTopBlocks) {
+        pdl::launch_arch(dim3(tokens, q_heads), kHeadDim, 0, stream, merge,
+                         static_cast<const float*>(partial),
+                         static_cast<const __nv_bfloat16*>(gate.data), out);
+    } else {
+        const auto dmerge = q_heads == 4    ? sparse_attention_merge_dynamic_kernel<4>
+                            : q_heads == 6  ? sparse_attention_merge_dynamic_kernel<6>
+                            : q_heads == 8  ? sparse_attention_merge_dynamic_kernel<8>
+                            : q_heads == 12 ? sparse_attention_merge_dynamic_kernel<12>
+                            : q_heads == 16 ? sparse_attention_merge_dynamic_kernel<16>
+                            : q_heads == 18 ? sparse_attention_merge_dynamic_kernel<18>
+                                            : sparse_attention_merge_dynamic_kernel<kQueryHeads>;
+        dmerge<<<dim3(tokens, q_heads), kHeadDim, 0, stream>>>(
+            static_cast<const float*>(partial), static_cast<const __nv_bfloat16*>(gate.data), out,
+            splits);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1180,13 +1231,14 @@ template <KvCacheStorage Storage, int Shift>
 void launch(int group, const __nv_bfloat16* q, const int* first, const int* selected,
             const int* counts, const KvPlanes& planes, const std::int32_t* table, float scale,
             std::int32_t tokens, float* partial, const AttentionGate& gate, __nv_bfloat16* out,
-            cudaStream_t stream) {
+            cudaStream_t stream, std::int32_t top_blocks) {
     (group == kWideGroup     ? launch_group<kWideGroup, Storage, Shift>
      : group == kMiddleGroup ? launch_group<kMiddleGroup, Storage, Shift>
      : group == kNarrowGroup
          ? launch_group<kNarrowGroup, Storage, Shift>
          : launch_group<kSmallGroup, Storage, Shift>)(q, first, selected, counts, planes, table,
-                                                      scale, tokens, partial, gate, out, stream);
+                                                      scale, tokens, partial, gate, out, stream,
+                                                      top_blocks);
 }
 
 // What the query whose position is `first` reads of a sealed `cache`.
@@ -1235,7 +1287,8 @@ void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& 
                      static_cast<const int*>(positions.data),
                      static_cast<const int*>(selected.data),
                      static_cast<const int*>(counts.data), pages,
-                     static_cast<const int*>(table.data), scale, dst, partial, 16);
+                     static_cast<const int*>(table.data), scale, dst, partial, 16, kTopBlocks,
+                     kSplits);
     CUDA_CHECK(cudaGetLastError());
     pdl::launch_arch(dim3(n, 16), kHeadDim, 0, stream, sparse_attention_merge_kernel<16>,
                      static_cast<const float*>(partial),
@@ -1285,21 +1338,28 @@ void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& 
                              static_cast<__nv_bfloat16*>(out.data), {}, stream);
 }
 
-std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens, KvCacheStorage storage) {
+std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens, KvCacheStorage storage,
+                                                     std::int32_t top_blocks) {
     require(tokens > 0, "tokens must be positive");
+    require(top_blocks >= 1 && top_blocks <= kQsaTopBlocksMax,
+            "top_blocks must be within 1..kQsaTopBlocksMax");
     if (kv_storage_sealed(storage)) {
+        require(top_blocks == kTopBlocks, "a sealed cache uses the 512-block budget");
         return sealed::sparse_attention_workspace_bytes(kQueryHeads, tokens);
     }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32,
-                       {kPartialFloats, kQueryHeads, kSplits, std::min(tokens, kSplitTokens)});
+                       {kPartialFloats, kQueryHeads, split_count(top_blocks),
+                        std::min(tokens, kSplitTokens)});
     return layout.peak_bytes(1);
 }
 
 void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, const Tensor& selected,
                               const Tensor& counts, const PagedKVLayerView& cache, float scale,
                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                              const AttentionGate& gate) {
+                              const AttentionGate& gate, std::int32_t top_blocks) {
+    require(top_blocks >= 1 && top_blocks <= kQsaTopBlocksMax,
+            "top_blocks must be within 1..kQsaTopBlocksMax");
     require(gate.data == nullptr || q.ne[2] <= kSplitTokens, "a gate joins up to eight queries");
     require(cache.head_dim == kHeadDim && cache.num_kv_heads >= 1 &&
                 cache.block_table.dtype == DType::I32 && cache.block_table.data != nullptr,
@@ -1319,8 +1379,8 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                 first_position.numel() >= 1,
             "first_position must be a device I32 word");
     require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
-                selected.ne[0] == kTopBlocks && selected.ne[1] == tokens,
-            "selected must be contiguous I32 [512, tokens]");
+                selected.ne[0] == top_blocks && selected.ne[1] == tokens,
+            "selected must be contiguous I32 [top_blocks, tokens]");
     require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
                 counts.ne[0] == tokens,
             "counts must be contiguous I32 [tokens]");
@@ -1329,6 +1389,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
             "out must be contiguous BF16 [256, q heads, tokens]");
     require(std::isfinite(scale) && scale > 0.0f, "scale must be positive and finite");
     if (kv_storage_sealed(cache.storage)) {
+        require(top_blocks == kTopBlocks, "a sealed cache uses the 512-block budget");
         const SealedKVEdges& edges = cache.edges;
         const bool windowed        = tokens > kSealedKVStoreColumns;
         require(!windowed || (edges.key_window != nullptr && edges.value_window != nullptr),
@@ -1383,10 +1444,12 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
     float* partial_p = nullptr;
     if (tokens <= kSplitTokens) {
         Tensor partial =
-            workspace.alloc(DType::FP32, {kPartialFloats, q_heads, kSplits, tokens});
+            workspace.alloc(DType::FP32,
+                            {kPartialFloats, q_heads, split_count(top_blocks), tokens});
         partial_p = static_cast<float*>(partial.data);
     }
-    if (partial_p != nullptr && cache.storage == KvCacheStorage::BFloat16 &&
+    if (partial_p != nullptr && top_blocks == kTopBlocks &&
+        cache.storage == KvCacheStorage::BFloat16 &&
         detail::split_attention_supported(group, q_heads)) {
         detail::launch_split_attention({.q           = q_p,
                                         .first       = first_p,
@@ -1412,7 +1475,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
         (streamed ? launch<KvCacheStorage::STORAGE, 2>                                             \
                   : launch<KvCacheStorage::STORAGE, 6>)(group, q_p, first_p, select_p, counts_p,   \
                                                         planes, table_p, scale, tokens, partial_p, \
-                                                        gate, out_p, stream);                      \
+                                                        gate, out_p, stream, top_blocks);          \
         return;
         NINFER_SPARSE_ATTENTION_CASE(BFloat16)
         NINFER_SPARSE_ATTENTION_CASE(Float16)

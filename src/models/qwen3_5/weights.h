@@ -102,9 +102,19 @@ struct VisionOverlayLayout {
     std::size_t staging_bytes = 0;
 };
 
+/// The five indexer parameters of a QSA-27B full-attention text layer. The MTP
+/// block has no trained indexer (the QSA fork's qwen35.cpp keeps every MTP key).
+struct QsaIndexerWeights {
+    WeightId query, key, query_norm, key_norm;
+    // Absent when the donor's indexer has no per-token key norm (Prefrontal-AI's
+    // long-16k-1M-heavy run): the Op then pools the raw keys and norms the block mean.
+    std::optional<WeightId> key_pre_norm;
+};
+
 struct AttentionWeights {
     WeightId query, key, gate, value;
     WeightId query_norm, key_norm, output;
+    std::optional<QsaIndexerWeights> qsa;
 };
 
 struct GdnWeights {

@@ -11,6 +11,7 @@ set(ninfer_op_tests
   ple_inject
   ngram_rows
   qsa_indexer
+  qsa_indexer27b
   sparse_attention
   kv_stream
   moe_route

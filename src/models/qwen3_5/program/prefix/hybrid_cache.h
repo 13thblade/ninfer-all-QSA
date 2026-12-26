@@ -152,11 +152,21 @@ public:
     // ---- Host write-through (§9.3) --------------------------------------------------------------
     // Copies a Device-resident snapshot (image and tail) to Host slabs, evicting nothing worth
     // more than it and never `keep` (the lane's newest superseded tap, §9.3). Returns false when
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     // there is no Host tier, no slabs could be freed or the driver refused the copy
     // (HostCopyRefused). The snapshot is pinned until the copy completes.
     bool start_snapshot_host_write(runtime::prefix_cache::SnapshotRef snapshot,
                                    runtime::prefix_cache::SnapshotRef keep, RankStreams producers,
                                    cudaStream_t transfer);
+=======
+    // there is no Host tier or no slabs could be freed. The snapshot is pinned until the copy
+    // completes. Under `--qwen38-27b-qsa` the StateImage carries the QSA indexer region; it is
+    // read out of the shared per-lane planes, so `qsa_lane` names the lane the snapshot was taken
+    // on -- its indexer state is what lands in the snapshot's Host replica.
+    bool start_snapshot_host_write(runtime::prefix_cache::SnapshotRef snapshot,
+                                   runtime::prefix_cache::SnapshotRef keep, cudaStream_t producer,
+                                   cudaStream_t transfer, std::uint32_t qsa_lane);
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     // Copies every Device-only node of `nodes` to a Host slab in one batch, evicting anything but
     // `keep` (the lane's newest superseded tap, §9.3) and no retained snapshot with a GDSF
     // priority above `claim` (the lane's snapshots, PrefixCacheIndex::retained_priority). Nodes
@@ -186,7 +196,8 @@ public:
     void open_restore(RankStreams producers);
     void restore_block(runtime::prefix_cache::NodeRef node, HybridBlockPages destination);
     void restore_tail(runtime::prefix_cache::SnapshotRef snapshot, HybridBlockPages destination);
-    void restore_image(runtime::prefix_cache::SnapshotRef snapshot, std::int32_t device_slot);
+    void restore_image(runtime::prefix_cache::SnapshotRef snapshot, std::int32_t device_slot,
+                       std::uint32_t qsa_lane);
     // Enqueues the batch in the order a forward pass reads it: a prelude (the snapshot tail, every
     // backend page, and the image's continuation hidden and DFlash state), then each model layer's
     // KV planes or recurrent state, recording an event after the prelude and after every layer.
@@ -290,6 +301,9 @@ private:
         // The snapshot whose Host image lands in `image_slot`.
         std::optional<runtime::prefix_cache::SnapshotRef> image;
         std::int32_t image_slot = -1;
+        // The destination lane whose shared QSA indexer planes the image's QSA region lands into
+        // (0 when the model carries no QSA state). Set with `image` in restore_image.
+        std::uint32_t image_lane = 0;
         PageCopies copies;
         PageCopies tail_copies;
         cudaEvent_t prelude = nullptr;

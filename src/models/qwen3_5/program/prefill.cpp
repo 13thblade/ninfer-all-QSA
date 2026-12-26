@@ -6,6 +6,8 @@
 #include "core/device.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/logprob_topk.h"
+#include "ninfer/ops/kv_stream.h"
+#include "ninfer/ops/qsa_indexer.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scalar.h"
@@ -53,13 +55,19 @@ DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
 void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          const ops::SamplingConfig* sampling,
                          const ops::SamplingConfig* draft_sampling, std::int32_t state_source_slot,
-                         std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent) {
+                         std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent,
+                         std::uint32_t lane) {
     card.set_sampling(sampling);
     card.set_proposal_sampling(draft_sampling);
     card.set_linear_state_slots(state_source_slot, state_destination_slot);
     card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);
     card.set_mtp_proposal_extent(mtp_proposal_extent);
+    card.set_qsa_indexer(execution.qsa_indexer);
+    // --qwen38-27b-qsa: a single-sequence call binds the one lane the sparse branch
+    // scores, appends and reads on.
+    card.set_sequence_lanes(std::span<const std::uint32_t>(&lane, 1));
     card.set_fast_prefill_kernel(execution.fast_prefill_kernel);
+    card.set_qsa_prefill(execution.qsa_prefill);
     if (execution.proposal_head == ProposalHead::Full) {
         card.set_proposal_head(nullptr, nullptr, 0);
         return;
@@ -106,7 +114,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     card.set_mtp_attention_window(state.execution.mtp_attention_window);
     configure_text_card(card, state.execution, state.sampling, state.draft_sampling,
                         state.state_source_slot, state.state_destination_slot,
-                        state.mtp_proposal_extent);
+                        state.mtp_proposal_extent, state.lane);
     card.set_readout(state.readout_count);
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
@@ -144,7 +152,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
     card.set_mtp_attention_window(state.execution.mtp_attention_window);
     configure_text_card(card, state.execution, state.sampling, state.draft_sampling,
                         state.state_source_slot, state.state_destination_slot,
-                        state.mtp_proposal_extent);
+                        state.mtp_proposal_extent, state.lane);
     card.set_readout(state.readout_count);
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
@@ -784,6 +792,11 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
             }
         }
 
+        // --qwen38-27b-qsa: this lane's record starts with the prompt it was admitted with -- the
+        // media identity of everything it will write, the closure point a later turn continues
+        // from, and the KV the resume already put there.
+        qsa_begin_lane_prefix(lane, staged.prompt, sequence);
+
         staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
         request.lifecycle = Lifecycle::Prefilling;
     } catch (...) {
@@ -1033,6 +1046,93 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             extra_replay_fold[shard - 1]->execute(fold_span,
                                                   static_cast<std::int32_t>(record_width),
                                                   compute_streams[state_images->shard(shard).rank]);
+        }
+
+        // --qwen38-27b-qsa: a verification pooled into its lane's scratch tail, so the
+        // live indexer state is still at the pre-verification frontier. Per lane,
+        // re-pool exactly the accepted columns: rejected drafts never enter pooled/tail,
+        // and the blocks they completed are overwritten with the accepted prefix here.
+        if (qsa_indexer_state && qsa_indexer_state->record_width != 0) {
+            qwen3_5::QsaIndexerState& qsa = *qsa_indexer_state;
+            const cudaStream_t stream = compute_streams[state_images->shard(0).rank];
+            const std::uint32_t layers = qsa.lane_states[0].layers.size();
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const std::uint32_t lane      = lanes[row];
+                const std::uint32_t committed = cancelled[row] ? 0U : accepted_tokens[row];
+                if (committed > qsa.record_width) {
+                    throw std::logic_error("QSA speculative commit exceeds its record width");
+                }
+                const Tensor first_position(
+                    static_cast<std::byte*>(qsa.first_position.data) +
+                        lane * sizeof(std::int32_t),
+                    DType::I32, {1});
+                if (committed != 0) {
+                    const float eps = parameters.model.config().text.rms_norm_eps;
+                    qwen3_5::QsaIndexerLaneState& lane_state = qsa.lane_states[lane];
+                    std::uint32_t full = 0;
+                    for (const auto& block : parameters.text.layers) {
+                        const auto* attention =
+                            std::get_if<execution::AttentionParameters>(&block.mixer);
+                        if (attention == nullptr || !attention->qsa) { continue; }
+                        const execution::QsaIndexerParameters& index = *attention->qsa;
+                        qwen3_5::QsaIndexerLayerState& state = lane_state.layers.at(full);
+                        // The (lane, layer)'s record region, layer-major over the lanes.
+                        const std::int32_t region = static_cast<std::int32_t>(
+                            (static_cast<std::uint64_t>(lane) * static_cast<std::uint64_t>(layers) +
+                             static_cast<std::uint64_t>(full)) *
+                            static_cast<std::uint64_t>(qsa.record_width));
+                        const Tensor projection = qsa.records.slice(
+                            1, region, static_cast<std::int32_t>(committed));
+                        const Tensor* pre_norm =
+                            index.key_pre_norm ? &*index.key_pre_norm : nullptr;
+                        const ops::QsaIndexerWeights weights{&index.query_norm, &index.key_norm,
+                                                             pre_norm};
+                        // The accepted verification columns are text tokens, so their
+                        // three axes are equal: leave rope_positions null but keep the
+                        // persistent tail axis plane in step with the live tail.
+                        const ops::QsaIndexerPositions positions{nullptr, &state.tail_axes,
+                                                                nullptr};
+                        ops::qsa_indexer_append(projection, first_position, weights, eps,
+                                                rope_yarn, state.pooled, state.tail, stream,
+                                                positions);
+                        ++full;
+                    }
+                    if (full != layers) {
+                        throw std::logic_error(
+                            "QSA speculative commit found an unexpected layer count");
+                    }
+                }
+                // --kv-resident: the verification already wrote its N columns into the
+                // lane's pinned host copy and resolved them into the lane's device
+                // pool. The rejected tail must not stay resident in the lane's
+                // KvStreamMap, or a later narrow call could read stale bytes instead of
+                // re-copying from the host copy. Commit is not a captured graph, so
+                // reading the staged first position back to the host is safe here.
+                if (qsa.stream != nullptr && committed < qsa.record_width) {
+                    std::int32_t first_host = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(&first_host, first_position.data,
+                                               sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                               stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    const std::int32_t first_block =
+                        (first_host + static_cast<std::int32_t>(committed)) /
+                        ops::kKvStreamPageTokens;
+                    const std::int32_t end_block =
+                        (first_host + static_cast<std::int32_t>(qsa.record_width) - 1) /
+                            ops::kKvStreamPageTokens +
+                        1;
+                    if (end_block > first_block) {
+                        for (std::uint32_t layer = 0; layer < qsa.stream->layers; ++layer) {
+                            ops::kv_stream_evict(
+                                qsa.stream->layer_states[
+                                    static_cast<std::size_t>(lane) * qsa.stream->layers +
+                                    static_cast<std::size_t>(layer)]
+                                    .map,
+                                first_block, end_block, stream);
+                        }
+                    }
+                }
+            }
         }
 
         // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend.
@@ -1383,8 +1483,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         execution::PrefillContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get()},
+             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill,
+             mtp_attention_window, experts.get(), steering.get(),
+             qsa_indexer_state ? &*qsa_indexer_state : nullptr},
             text_kv_view(sequence),
             mtp_kv_view(sequence),
             decoder->text_kv,
@@ -1397,7 +1498,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             selectors.source,
             selectors.destination,
             staged.initial_mtp_extent,
-            0};
+            0,
+            sequence.lane};
         if (draft_sampling_config.data != nullptr) {
             schedule_state.draft_sampling = static_cast<const ops::SamplingConfig*>(
                 draft_sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1).data);
@@ -1754,6 +1856,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 fetch_readout(schedule_state.readout_count);
             }
         }
+        // The prompt has ended and the state is still exactly there: this is where upstream takes
+        // the snapshot a later turn closure resumes from (qwen4_exp_core.cpp:2219, `snapshot`
+        // before the first generated token advances the state).
+        if (qsa_live_continuation()) { qsa_capture_anchor(sequence); }
         const std::uint32_t draft_count = staged.prepare_mtp ? staged.initial_mtp_extent : 0U;
         std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> initial_drafts{};
         const bool drafts_pending = token_left && draft_count != 0;
@@ -2024,6 +2130,10 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         std::array<LanePass, kMaximumConcurrency> passes{};
         std::vector<execution::PrefillSegment> pass_segments;
         pass_segments.reserve(segments);
+        // --qwen38-27b-qsa: the row-bound KV view of each segment, in segment order;
+        // the sparse branch appends and reads each part through its own.
+        std::vector<qwen3_5::PagedKVCacheView> qsa_views;
+        if (qsa_indexer_state.has_value()) { qsa_views.reserve(segments); }
         std::int32_t column = 0;
         std::size_t outputs = 0;
         bool logprobs       = false;
@@ -2045,10 +2155,19 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
             if (request.readout_tokens.size() > kMaximumReadoutTokens) {
                 throw std::logic_error("readout token ids exceed the round buffer");
             }
+            const qwen3_5::PagedKVCacheView row_view =
+                qsa_indexer_state.has_value() ? text_kv_view(sequence)
+                                              : qwen3_5::PagedKVCacheView();
             if (pass.prompt != 0) {
                 pass_segments.push_back(execution::PrefillSegment{
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
                     .ids = std::span<const int>(staged.prompt.token_ids)
                                .subspan(staged.cursor, pass.prompt),
+=======
+                    .ids                    = std::span<const int>(staged.prompt.token_ids)
+                                                  .subspan(staged.cursor, pass.prompt),
+                    .lane                   = lane,
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
                     .begin                  = staged.cursor,
                     .kv_table_row           = kv_row,
                     .state_source_slot      = pass.selectors.source,
@@ -2060,6 +2179,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                     .readout                = branched ? std::span<const std::int32_t>{}
                                                        : std::span<const std::int32_t>(request.readout_tokens),
                 });
+                if (qsa_indexer_state.has_value()) { qsa_views.push_back(row_view); }
                 column += static_cast<std::int32_t>(pass.prompt);
                 pass.prompt_end = column;
                 if (!branched) { ++outputs; }
@@ -2079,6 +2199,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                     }
                     pass_segments.push_back(execution::PrefillSegment{
                         .ids                    = std::span<const int>(branch.tokens),
+                        .lane                   = lane,
                         .begin                  = staged.prompt_tokens,
                         .kv_table_row           = kv_row,
                         .state_source_slot      = block_source,
@@ -2088,6 +2209,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                         .sampling               = sampling,
                         .readout = std::span<const std::int32_t>(branch.readout_tokens),
                     });
+                    if (qsa_indexer_state.has_value()) { qsa_views.push_back(row_view); }
                     column += static_cast<std::int32_t>(branch.tokens.size());
                     ++outputs;
                 }
@@ -2125,7 +2247,12 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         card.set_expert_runtime(experts.get());
         card.set_steering(steering.get());
         card.set_rope_yarn(rope_yarn);
+        card.set_qsa_indexer(qsa_indexer_state ? &*qsa_indexer_state : nullptr);
+        if (qsa_indexer_state.has_value()) {
+            card.set_qsa_kv_views(std::span<const qwen3_5::PagedKVCacheView>(qsa_views));
+        }
         card.set_fast_prefill_kernel(fast_prefill_kernel);
+        card.set_qsa_prefill(qsa_prefill);
         card.set_gdn_state_action(execution::GdnStateAction::UpdateInPlace, nullptr);
         timing.pause();
         const execution::PrefillChunkResult result =

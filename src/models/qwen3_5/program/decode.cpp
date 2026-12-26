@@ -41,7 +41,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                                    state.execution.device.stream));
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
-                         {}, state.execution.linear_attention, state.execution.io,
+                         state.qsa_kv, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache, state.mtp_cache);
         card.set_stage_runtime(state.execution.stages);
@@ -50,6 +50,11 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
+        card.set_qsa_indexer(state.execution.qsa_indexer);
+        // --qwen38-27b-qsa: the sparse branch's per-row lane and KV view bindings;
+        // empty without the flag.
+        card.set_sequence_lanes(state.sequence_lanes);
+        card.set_qsa_kv_views(state.qsa_kv_views);
         if (state.mtp_cache != nullptr) {
             card.set_mtp_attention_window(state.execution.mtp_attention_window);
         }
@@ -557,7 +562,7 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
     execution::DFlashAppendContext state{
         {device, parameters, work, state_images->linear(0),
          replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-         proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, mtp_attention_window,
+         proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill, mtp_attention_window,
          experts.get(), steering.get()},
         *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
@@ -735,29 +740,63 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         if (structured_round) { structured_round->publish(); }
         arm_logprobs(logprobs);
 
+        // --qwen38-27b-qsa: the sparse branch reads each row's sequence through its
+        // bound execution view; admission pins row r to lanes[r], so the views and
+        // lanes travel with the round's membership.
+        qwen3_5::PagedKVCacheView qsa_kv;
+        std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views;
+        std::span<const std::uint32_t> sequence_lanes;
+        if (qsa_indexer_state.has_value()) {
+            qsa_kv_views.reserve(lanes.size());
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                qsa_kv_views.push_back(text_kv_view(active_sequence(lanes[row])));
+            }
+            qsa_kv = qsa_kv_views.front();
+            sequence_lanes = lanes;
+        }
+
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
              mtp_attention_window, experts.get(), steering.get(), read_ahead.get(),
              weight_ahead.get()},
+=======
+             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill,
+             mtp_attention_window, experts.get(), steering.get(),
+             qsa_indexer_state ? &*qsa_indexer_state : nullptr, read_ahead.get()},
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
             *ordinary_host_egress,
             state_images->continuation_hidden_store(),
+            qsa_kv,
+            qsa_kv_views,
+            sequence_lanes,
             mtp ? decoder->mtp_cache() : nullptr};
 
         mark_workspace_usage(workspace_plan.ordinary_round);
+        clear_qsa_stream_round_flags(lanes);
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size())); }
+        queue_qsa_stream_overflow_fetch();
         submit_range.reset();
         timing.begin_wait();
         {
             nvtx::ScopedRange wait_range(nvtx::Name::DecodeOrdinaryWait, nvtx::Category::Control,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
+        }
+        check_qsa_stream_overflow();
+        if (qsa_stream_overflow_mask != 0) {
+            // Only an MTP verification round can degrade to column 0 in place. These paths have
+            // no draft columns to discard, so a reported overflow must not be consumed silently.
+            throw std::logic_error(
+                "QSA streamed KV pool overflow outside an MTP verification round; "
+                "raise --kv-resident to widen the pool");
         }
         observe_masks(lanes);
         timing.end_wait();
@@ -901,8 +940,15 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                            std::span<const std::uint32_t>(room.data(), lanes.size()), cohort_key),
                        1U, draft_window);
     }
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     const std::uint32_t width     = verify_window + 1;
     const std::uint32_t proposals = copy_round ? draft_window : verify_window;
+=======
+    const std::uint32_t width = verify_window + 1;
+    if (qsa_indexer_state && width > capacity - maximum_frontier) {
+        throw std::logic_error("QSA MTP verification exceeds its planned context budget");
+    }
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
 
     const auto started = Clock::now();
     try {
@@ -980,23 +1026,56 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
         arm_logprobs(logprobs);
         qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_window);
+        // --qwen38-27b-qsa: each row's target verification reads and appends the
+        // sequence's row through its bound execution view; admission pins row r to
+        // lanes[r], so the views and lanes travel with the round's membership.
+        qwen3_5::PagedKVCacheView qsa_kv;
+        std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views;
+        std::span<const std::uint32_t> sequence_lanes;
+        if (qsa_indexer_state.has_value()) {
+            qsa_kv_views.reserve(lanes.size());
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                qsa_kv_views.push_back(text_kv_view(active_sequence(lanes[row])));
+            }
+            qsa_kv = qsa_kv_views.front();
+            sequence_lanes = lanes;
+        }
         execution::MtpBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
              mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+=======
+             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill,
+             mtp_attention_window, experts.get(), steering.get(),
+             qsa_indexer_state ? &*qsa_indexer_state : nullptr},
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
             *mtp_host_ingress,
             *mtp_host_egress,
-            state_images->continuation_hidden_store()};
+            state_images->continuation_hidden_store(),
+            qsa_kv,
+            qsa_kv_views,
+            sequence_lanes};
         schedule_state.sampled_drafts = gumbel_sampling;
+        schedule_state.qsa_round_flags =
+            qsa_stream_round_flags.has_value()
+                ? static_cast<const std::int32_t*>(qsa_stream_round_flags->p)
+                : nullptr;
+        schedule_state.qsa_row_lanes =
+            qsa_stream_row_lanes.has_value()
+                ? static_cast<const std::uint32_t*>(qsa_stream_row_lanes->p)
+                : nullptr;
 
         mark_workspace_usage(workspace_plan.mtp_round);
+        clear_qsa_stream_round_flags(lanes);
         execution::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                     verify_window, proposals, envelopes, executable);
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size() * width)); }
+        queue_qsa_stream_overflow_fetch();
         submit_range.reset();
         timing.begin_wait();
         {
@@ -1004,6 +1083,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
+        check_qsa_stream_overflow();
+        // --kv-resident: an overflowed lane's drafts were withheld on the device before
+        // acceptance, so the egress, the selected hidden state and the next round are already in
+        // phase. check_qsa_stream_overflow refuses code 2 and records the round's diagnostics;
+        // patching the host egress here would be both too late and a second source of truth.
         observe_masks(lanes);
         timing.end_wait();
 
@@ -1283,8 +1367,13 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
+<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
              mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+=======
+             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill,
+             mtp_attention_window, experts.get(), steering.get()},
+>>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,
@@ -1295,15 +1384,25 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         schedule_state.neural_proposal_drafts = neural_drafts;
 
         mark_workspace_usage(workspace_plan.dflash_round);
+        clear_qsa_stream_round_flags(lanes);
         execution::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                        verify_drafts, envelopes, target_envelope, executable);
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size() * width)); }
+        queue_qsa_stream_overflow_fetch();
         submit_range.reset();
         timing.begin_wait();
         {
             nvtx::ScopedRange wait_range(nvtx::Name::DecodeDFlashWait, nvtx::Category::Control,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
+        }
+        check_qsa_stream_overflow();
+        if (qsa_stream_overflow_mask != 0) {
+            // Only an MTP verification round can degrade to column 0 in place. These paths have
+            // no draft columns to discard, so a reported overflow must not be consumed silently.
+            throw std::logic_error(
+                "QSA streamed KV pool overflow outside an MTP verification round; "
+                "raise --kv-resident to widen the pool");
         }
         observe_masks(lanes);
         timing.end_wait();

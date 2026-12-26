@@ -107,6 +107,13 @@ struct ServeOptions {
     TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
     bool invariant_attention         = false;
+    // Qwen3.8-27B: run the QSA sparse attention branch of every full-attention layer.
+    bool qwen38_27b_qsa              = false;
+    // Qwen3.8-27B with --qwen38-27b-qsa: --qsa-top-blocks, the history a QSA query sees.
+    std::uint32_t qsa_top_blocks = 0;
+    // --qwen38-27b-qsa: let prefill run the QSA sparse branch too (the default keeps prefill
+    // dense and applies QSA only to decode). Requires --qwen38-27b-qsa.
+    bool qsa_prefill = false;
     // Qwen3.8-Flash-Next: where the expert banks live, and where its n-gram table comes from.
     ExpertResidency expert_residency = ExpertResidency::Device;
     std::optional<std::uint64_t> expert_cache_bytes;
@@ -116,6 +123,8 @@ struct ServeOptions {
     std::uint32_t kv_page_budget_mib = 0;
     QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32; // Flash-Next: --qsa-indexer-dtype
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
+    std::uint32_t host_kv_resident_positions = 0;       // Qwen3.8-27B QSA: --hostKV-resident
+    std::string kv_ssd_dir;                             // Qwen3.8-27B QSA: --kv-ssd-dir
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv                    = LoopKvCache::PerPass; // Inkling 2: --loop-kv

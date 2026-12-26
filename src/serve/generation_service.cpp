@@ -364,9 +364,14 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.tensor_parallel_transport = options.tensor_parallel_transport;
     engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     engine_options.invariant_attention      = options.invariant_attention;
+    engine_options.qwen38_27b_qsa           = options.qwen38_27b_qsa;
+    engine_options.qsa_top_blocks        = options.qsa_top_blocks;
+    engine_options.qsa_prefill           = options.qsa_prefill;
     engine_options.expert_residency           = options.expert_residency;
     engine_options.ngram_table                = options.ngram_table;
     engine_options.kv_resident_positions      = options.kv_resident_positions;
+    engine_options.host_kv_resident_positions = options.host_kv_resident_positions;
+    engine_options.kv_ssd_dir                 = options.kv_ssd_dir;
     engine_options.kv_host_tier               = options.kv_host_tier;
     engine_options.expert_cache_bytes         = options.expert_cache_bytes;
     engine_options.hybrid_experts             = options.hybrid_experts;
@@ -748,7 +753,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 std::chrono::duration<double>(Clock::now() - acquisition_started).count();
         } else {
             std::size_t remaining_media_bytes =
-                std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
+                options_.max_request_bytes;
             ninfer::PromptInput input =
                 to_prompt_input(request, semantics, [&](const ContentPart& part) {
                     return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
@@ -851,7 +856,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     try {
         std::size_t remaining_media_bytes =
-            std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
+            options_.max_request_bytes;
         ninfer::PromptInput input =
             to_prompt_input(request, semantics, [&](const ContentPart& part) {
                 return acquire_media(part, deadline, is_cancelled, remaining_media_bytes,
@@ -886,7 +891,7 @@ std::string GenerationService::render_prompt(const GenerationRequest& request,
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     try {
         std::size_t remaining_media_bytes =
-            std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
+            options_.max_request_bytes;
         ninfer::PromptInput input =
             to_prompt_input(request, semantics, [&](const ContentPart& part) {
                 return acquire_media(part, deadline, is_cancelled, remaining_media_bytes,
@@ -1004,6 +1009,10 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.metrics.speculative_draft_tokens     = result.speculative.drafted_tokens;
     outcome.metrics.speculative_accepted_tokens  = result.speculative.accepted_tokens;
     outcome.metrics.speculative_fallback_steps   = result.speculative.fallback_steps;
+    outcome.metrics.qsa_stream_overflow_rounds   = result.speculative.qsa_stream_overflow_rounds;
+    outcome.metrics.qsa_stream_degraded_rounds   = result.speculative.qsa_stream_degraded_rounds;
+    outcome.metrics.qsa_stream_max_overflow_code =
+        result.speculative.qsa_stream_max_overflow_code;
     outcome.metrics.ngram_rounds                 = result.speculative.ngram_rounds;
     outcome.metrics.ngram_drafted_tokens         = result.speculative.ngram_drafted_tokens;
     outcome.metrics.ngram_accepted_tokens        = result.speculative.ngram_accepted_tokens;
