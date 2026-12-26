@@ -227,3 +227,19 @@ ordinary, MTP, DFlash and DFlash2 execution.
 ```
 
 Read the reported finish reason: an output/context limit or cancellation can truncate the JSON.
+
+## Qwen3.8-27B QSA
+
+For an artifact carrying the QSA block indexer, `--qwen38-27b-qsa` runs QSA sparse attention on its full-attention layers while GDN layers are unchanged. The single-request `ninfer` CLI keeps prefix reuse disabled by default and runs non-streamed QSA unless `--kv-resident` is positive:
+
+```bash
+./build/apps/ninfer models/qwen3_8_27b_qsa.ninfer \
+  --qwen38-27b-qsa \
+  --prompt "Explain KV block selection in one paragraph." \
+  --max-context 32768 \
+  --max-new 128 \
+  --kv-dtype int8
+```
+
+Add `--kv-resident 16384` (with `--qwen38-27b-qsa`) to run RAM KV streaming for that one request (`ContextCacheMode::Qsa`): KV is authoritative in pinned host memory and each decode reads the selected block window from the device pool. Without a positive `--kv-resident`, `ninfer` runs non-streamed root-only QSA. `--qsa-top-blocks` sets the selected block count; `--qsa-prefill` (sparse prefill) and `--qsa-lookahead off|l-4|l-8` (early selection overlap) are approximate options and both default to off. The server (`ninfer-serve`) additionally enables hybrid prefix reuse by default for non-streamed QSA and a cross-request continuation store under RAM streaming; see [QSA-27B serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html#qsa-27b-serving).
+

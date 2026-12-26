@@ -15,6 +15,7 @@ Options specific to the catalog, including `--disk-kv-path`, also select it.
 For other model families, see [whole-sequence reuse](#context-cache-of-the-other-families).
 Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#prefix-caching) before combining policies.
 
+With `--qwen38-27b-qsa` the checkpoint catalog is not available. QSA offers three context-cache shapes instead: the hybrid cache (default for non-streamed QSA, `ContextCacheMode::Hybrid`, restoring pooled keys, live tail and tail axes from the snapshot's host replica), RAM KV streaming with a continuation image store (`--kv-resident N > 0`, `ContextCacheMode::Qsa`, resuming live lane state, lane anchors or stored host images), and non-streamed root-only execution (`--no-prefix-reuse` with `--kv-resident` unset or `0`). Session snapshot files and the Legacy slot save/restore endpoints do not carry QSA indexer state and are not supported on QSA. See [QSA-27B serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html#qsa-27b-serving).
 ## Disk tier
 
 `--disk-kv-path DIR` adds a disk tier under the Host tier. When a private continuation is evicted,

@@ -613,7 +613,13 @@ on the GPU. Smaller formats save memory but can change which blocks the model re
 
 `--kv-resident N|all|auto` · **Default** `auto`: all with tensor parallelism, otherwise 32,768 with host or disk experts; with device experts all, or on one GPU, where every position's KV would leave less than 320 MiB beside the sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging copy and the prompt span, at least 32,768 (16,384 for a drafter when the indexer needs over half the free memory or the streamed prompt budget exceeds it)
 
-Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence keeps in device memory; past them the layers' KV streams from pinned host memory (see [streamed KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv)). With tensor parallelism, explicit streaming supports [Qwen4-35B-A3B on two GPUs](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#streamed-kv-with-tensor-parallelism) with INT8 KV, one sequence, device experts and ordinary decode or MTP. A [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) KV stays on the device whole: `auto` keeps every position there and a number is refused.
+Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence keeps in device memory; past them the layers' KV streams from pinned host memory (see [streamed KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv)). With tensor parallelism, explicit streaming supports [Qwen4-35B-A3B on two GPUs](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#streamed-kv-with-tensor-parallelism) with INT8 KV, one sequence, device experts and ordinary decode or MTP. A [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) KV stays on the device whole: `auto` keeps every position there and a number is refused. On Qwen3.8-27B with `--qwen38-27b-qsa`, `--kv-resident N` with `N > 0` instead selects RAM KV streaming (`ContextCacheMode::Qsa`): every position's KV lives in pinned host memory for each lane and the device pool holds the resolved selection window; `0` or `all` keep non-streamed execution with the hybrid prefix cache.
+
+#### `--qwen38-27b-qsa`
+
+`--qwen38-27b-qsa` / `--no-qwen38-27b-qsa` · **Default** off
+
+Qwen3.8-27B only: run the QSA sparse block-attention branch of every full-attention layer instead of dense attention. The artifact must store the QSA block indexer. Requires one device, no tensor parallelism, `--max-concurrency` in `1..32` (native dense keeps `1..64`), no sealed KV cache format, and `--spec none` or `--spec mtp` (DFlash, DFlash2 and DSpine are refused). With `--kv-resident` unset, `0` or `all`, prefill stays dense and prefix reuse uses the hybrid prefix cache; with `--kv-resident N > 0`, KV lives in pinned host memory and the pool window streams from RAM. See [QSA-27B serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html#qsa-27b-serving).
 
 #### `--kv-page-budget`
 
@@ -1119,7 +1125,7 @@ Windows builds: budget the KV cache against dedicated memory less the weights an
 
 **Default** prefix reuse on
 
-Disable compatible-prefix caching.
+Disable compatible-prefix caching. With `--qwen38-27b-qsa` this selects non-streamed root-only QSA (each request prefills from root; no prefix cache). It cannot be combined with a positive `--kv-resident` RAM-streaming window.
 
 #### `--use-alt-prefix-caching`
 
@@ -1131,7 +1137,7 @@ The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/mai
 
 **Default** off
 
-Select the checkpoint catalog in place of the hybrid prefix cache. Rejected together with `--use-alt-prefix-caching` and with the hybrid options below.
+Select the checkpoint catalog in place of the hybrid prefix cache. Rejected together with `--use-alt-prefix-caching` and with the hybrid options below. With `--qwen38-27b-qsa` it is refused, as are catalog-selecting capacity and policy options that would put QSA in `ContextCacheMode::Legacy`; use the default hybrid cache, `--kv-resident N > 0` for RAM KV streaming, or `--no-prefix-reuse` for non-streamed root-only runs.
 
 #### `--device-snapshot-slots`
 
@@ -1169,7 +1175,7 @@ Hybrid: at startup, restore the Host tier from `PATH` if the file exists; when t
 
 `--device-state-slots N` · **Default** `min(max-concurrency, 8)`
 
-Extra Device checkpoint StateImages beyond the active-lane guarantee.
+Extra Device checkpoint StateImages beyond the active-lane guarantee. For QSA RAM streaming (`ContextCacheMode::Qsa`) it sizes the Device StateImage pool and must be at least `--max-concurrency` (default `--max-concurrency`). With non-streamed QSA the hybrid cache uses `--device-snapshot-slots` and `--device-state-slots` is refused.
 
 #### `--host-state-slots`
 
@@ -1185,7 +1191,7 @@ Shared pinned Host Main/Backend KV byte capacity in MiB.
 
 #### `--host-cache-mib`
 
-`--host-cache-mib N|auto` · **Default** hybrid `8192`; otherwise unset (component flags used)
+`--host-cache-mib N|auto` · **Default** hybrid `8192`; otherwise unset (component flags used) Under QSA RAM streaming (`ContextCacheMode::Qsa`) this budget sizes the continuation image store (`qsa_store`); `0` or unset keeps lane-retained state only and stores no images. Under non-streamed QSA hybrid it is the shared hybrid slab budget as usual.
 
 Single pinned Host RAM ceiling for the whole retention tier in MiB. Hybrid mode: the slab pool KV blocks and state snapshots share, split at run time by eviction value; `0` keeps the cache on the Device only, and a nonzero budget below one snapshot is rejected. Default cache: the engine derives the Host StateImage slot count from the checkpoint inventory the capture path creates, spends the remaining state headroom on more long anchors per continuation when `--auto-long-anchors` is on, and gives Host KV the remainder. `auto` sizes it once the weights are loaded (and, for Qwen3.8-Flash-Next, its experts pinned) from the host memory still available, the smaller of the system's available memory, what the process's memory cgroup allows and, on Windows and WSL2, what every GPU's shared memory segment can still lock, less `--host-cache-reserve-mib` and, with Vision, the media caches, and never above `--host-cache-max-mib` or `--host-cache-percent` of the machine's memory; for a machine that serves this one process, since pinned pages cannot be reclaimed. Replaces `--host-state-slots` and `--host-kv-mib`, which are rejected alongside it. Qwen3.8-Flash-Next and Gemma 4 keep their sequences' state images within this budget (or `--host-kv-mib`).
 

@@ -368,7 +368,31 @@ KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwa
 
 `--kv-resident N|all|auto` · **Default** `auto`: all with tensor parallelism, otherwise 32,768 with host or disk experts; with device experts all, or on one GPU, where every position's KV would leave less than 320 MiB beside the sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging copy and the prompt span, at least 32,768 (16,384 for a drafter when the indexer needs over half the free memory or the streamed prompt budget exceeds it)
 
-Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence keeps in device memory; past them the layers' KV streams from pinned host memory (see [streamed KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv)). With tensor parallelism, explicit streaming supports [Qwen4-35B-A3B on two GPUs](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#streamed-kv-with-tensor-parallelism) with INT8 KV, one sequence, device experts and ordinary decode or MTP. A [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) KV stays on the device whole: `auto` keeps every position there and a number is refused.
+Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence keeps in device memory; past them the layers' KV streams from pinned host memory (see [streamed KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv)). With tensor parallelism, explicit streaming supports [Qwen4-35B-A3B on two GPUs](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#streamed-kv-with-tensor-parallelism) with INT8 KV, one sequence, device experts and ordinary decode or MTP. A [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) KV stays on the device whole: `auto` keeps every position there and a number is refused. On Qwen3.8-27B with `--qwen38-27b-qsa`, `--kv-resident N` with `N > 0` instead selects RAM KV streaming (`ContextCacheMode::Qsa`): every position's KV lives in pinned host memory for each lane and the device pool holds the resolved selection window; `0` or `all` keep non-streamed execution with the hybrid prefix cache.
+
+#### `--qwen38-27b-qsa`
+
+`--qwen38-27b-qsa` / `--no-qwen38-27b-qsa` · **Default** off
+
+Qwen3.8-27B only: run the QSA sparse block-attention branch of every full-attention layer instead of dense attention. The artifact must store the QSA block indexer. Requires one device, no tensor parallelism, `--max-concurrency` in `1..32` (native dense keeps `1..64`), no sealed KV cache format, and `--spec none` or `--spec mtp` (DFlash, DFlash2 and DSpine are refused). With `--kv-resident` unset, `0` or `all`, prefill stays dense and prefix reuse uses the hybrid prefix cache; with `--kv-resident N > 0`, KV lives in pinned host memory and the pool window streams from RAM. See [QSA-27B serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html#qsa-27b-serving) and [context cache choices](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#choose-the-cache).
+
+#### `--qsa-top-blocks`
+
+`--qsa-top-blocks N` · **Default** `0` (the artifact's selection budget, 512 blocks)
+
+Qwen3.8-27B with `--qwen38-27b-qsa`: how many 4-token history blocks each QSA query may select (`1..65536` blocks). `0` uses the artifact's own `indexer_budget` divided by 4. In RAM streaming (`--kv-resident N > 0`), widening `--qsa-top-blocks` also raises the minimum device pool window, which must still fit inside `--max-context`; a window that cannot fit is refused at startup rather than falling back silently.
+
+#### `--qsa-prefill`
+
+`--qsa-prefill` / `--no-qsa-prefill` · **Default** off (prefill runs dense attention)
+
+Qwen3.8-27B with `--qwen38-27b-qsa`: run prefill on the QSA sparse branch too instead of dense causal attention. Approximate quality option, off by default; decode and verification use sparse QSA attention either way. Prefill and decode both read the staged layer during RAM-streamed wide prefill, never the narrow decode pool directly.
+
+#### `--qsa-lookahead`
+
+`--qsa-lookahead off|l-4|l-8` · **Default** `off` (`0`, `4` and `8` are accepted aliases)
+
+Qwen3.8-27B with `--qwen38-27b-qsa`: compute a QSA layer's block selection ahead of that layer (`l-4`: 4 layers ahead; `l-8`: 8 QSA layers ahead, i.e. two full-attention intervals) so intervening layers' work overlaps selection preparation, while `l-8` computes the selection in place at L03 and L07 (L03 prepares L11, L07 computes its own selection and prepares L15, L11 consumes its prepared selection and prepares L19). Approximate overlap option, off by default; requires `--qwen38-27b-qsa` and runs on one device.
 
 ### Loop adapters
 

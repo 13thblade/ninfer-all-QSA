@@ -110,6 +110,32 @@ selected for this process.
 On Qwen4 and Flash-Next, [`--qsa-indexer-dtype`](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys)
 sets the storage format of the sparse-attention index independently of the KV cache.
 
+## QSA-27B serving
+
+`--qwen38-27b-qsa` serves a Qwen3.8-27B artifact that carries the block indexer (for example a `qwen3_8_27b_qsa_gguf` or `convert_qsa27b.py` output). The same artifact can also be served as native dense Qwen3.8-27B by omitting `--qwen38-27b-qsa`.
+
+Startup gates (refused with an explicit error, never silently ignored):
+
+- one GPU and no tensor parallelism; `--max-concurrency` in `1..32` (native dense allows `1..64`);
+- `--spec none` or `--spec mtp` only (block drafters such as DFlash2 are not wired to the QSA indexer); under RAM streaming the verify window is at most 15 drafts;
+- non-sealed KV storage (`--kv-dtype int8`, `rk4v4`, `bf16`, and the other non-sealed formats); `--kv-host-mib` is excluded because RAM streaming already owns pinned host KV;
+- `--kv-resident N > 0` cannot be combined with `--no-prefix-reuse`.
+
+Context-cache choices under `--qwen38-27b-qsa`:
+
+- **Non-streamed hybrid (default)**: `ContextCacheMode::Hybrid` on the hybrid prefix cache. Prefill is dense by default and decode/verify is QSA sparse. Snapshot host replicas carry the QSA `pooled` keys, live `tail` and `tail_axes` alongside GDN state, so prefix and turn resumes restore the indexer's state. Exact taps split chunks at their frontier; K/V-only last-layer passes are disabled for QSA so every chunk appends its last-layer indexer state.
+- **RAM KV streaming**: pass `--kv-resident N > 0` (`ContextCacheMode::Qsa`). Every full-attention layer's KV for every lane is kept in pinned host memory at `--max-context` capacity, while the GPU holds a shared staging layer for wide prefill and a per-layer resolved pool window of 4-token blocks for narrow decode/verify. `--kv-resident 0` or `all` selects the non-streamed hybrid mode instead. Window geometry is checked at startup: the device pool floor (`max(ceil(N/4), top_blocks + verify_columns + 1)` blocks times 4 tokens) must be strictly smaller than `--max-context`, or startup fails naming `--kv-resident`, `--qsa-top-blocks` and `--max-context`. If pinning the host KV fails, startup reports insufficient host RAM together with the requested byte count instead of falling back to non-streamed execution. Cross-request cold reuse comes from per-lane retained state or the continuation image store sized by `--host-cache-mib` (`0` or unset keeps lane-retained images only); a store image bundles the host `StateImage` (with QSA region), the lane's pinned KV plane prefix and MTP backend pages.
+- **Root-only**: `--no-prefix-reuse` (with `--kv-resident` unset or `0`) runs non-streamed QSA with no prefix cache.
+
+`--use-original-prefix-caching` (the Legacy checkpoint catalog), `ContextCacheMode::Legacy` with `context_cache.enabled=true` through the API, and catalog-only flags that would select Legacy mode (for example `--host-state-slots` or `--context-cache-policy`) are refused on QSA. Branched reads (`Engine::submit_branches` and the server's branched decision reads) are supported on QSA: branch tail positions and tail M-RoPE axes live in per-pass scratch so one branch never overwrites another branch's or the lane's persistent indexer tail. Session snapshot files and Legacy slot save/restore endpoints do not serialize QSA indexer state and are refused or empty on QSA; session reuse goes through the automatic cache or continuation store.
+
+Approximate options (both off by default, so default QSA keeps dense prefill and per-layer selection):
+
+- `--qsa-prefill` runs prefill on the sparse branch. Measure perplexity and quality on your workload before enabling it.
+- `--qsa-lookahead l-4` or `l-8` prepares a target QSA layer's block selection early from a preceding full-attention layer's output residual (`l-4` prepares the next full-attention layer; `l-8` prepares the full-attention layer 8 model layers ahead, so L03 and L07 compute their own selections in place while L07 also prepares L15, L11 prepares L19 and L15 prepares L23), letting the intervening layers' execution overlap selection preparation. Branch parts use scratch tail state for lookahead append.
+
+With `--vision`, `--vision-residency overlay` stages vision encode windows from host-backed weights to save VRAM, which helps on 24 GiB cards together with `--kv-dtype int8` and a `--prefill-chunk` sized to free VRAM (for example `2048`). Multi-request QSA above `--max-concurrency 1` does not capture CUDA decode graphs.
+
 ## Stop the server
 
 Press Ctrl+C twice to stop the server. The first press only shows a prompt on the console's bottom
