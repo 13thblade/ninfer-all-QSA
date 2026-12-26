@@ -477,7 +477,8 @@ int main() {
         failures += check(out.context_cache.enabled &&
                               out.context_cache.mode == ContextCacheMode::Qsa,
                           "CausalScoring dropped an explicit QSA streaming request");
-        options.context_cache.mode = ContextCacheMode::Hybrid;
+        options.context_cache.mode    = ContextCacheMode::Hybrid;
+        options.kv_resident_positions.reset();
         const EngineOptions nonstream = normalize_engine_options(options);
         failures += check(!nonstream.context_cache.enabled,
                           "non-streamed CausalScoring must keep context cache disabled");

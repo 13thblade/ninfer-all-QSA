@@ -519,7 +519,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
                          nullptr);
         Tensor t_gated(d_gated.data(), DType::BF16, {kDim, q_heads, tokens});
         ops::sparse_softmax_attention(t_q, t_first, t_selected, t_counts, cache, scale, workspace,
-                                      t_gated, nullptr, {.data = d_gate.data()});
+                                      t_gated, nullptr, {.data = d_gate.data()}, top);
         cuda_synchronize();
         failures += verify_exact((label + " gated").c_str(),
                                  from_device<std::uint16_t>(d_gated.data(), q.size()),
@@ -707,6 +707,13 @@ int main() {
         failures += run(storage, 6001, 8, 9204u, 4, 6);
         failures += run(storage, 2047, 9, 9205u, 1, 6);
         failures += run(storage, 6001, 8, 9206u, 1, 6);
+    }
+    for (const KvCacheStorage storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64}) {
+        failures += run(storage, 4096, 3, 9260u, 4, 6, false, false, 256);
+        failures += run(storage, 6001, 24, 9261u, 4, 6, false, false, 256);
+        failures += run(storage, 6001, 8, 9262u, kKvHeads, 12, false, false, 256);
+        failures += run(storage, 2047, 5, 9263u, 4, 6, true, false, 256);
+        failures += run(storage, 6001, 4, 9264u, 1, 4, false, false, 256);
     }
     failures += run(KvCacheStorage::BFloat16, 6001, 24, 9250u, 4, 6, false, false, 1024);
     failures += run(KvCacheStorage::BFloat16, 6001, 24, 9251u, kKvHeads, 12, false, false, 1024);
