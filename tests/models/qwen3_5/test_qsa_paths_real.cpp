@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <iomanip>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -548,6 +550,93 @@ int scenario_stream_whole_resume(const char* artifact, std::uint32_t lookahead,
                           "whole-prompt regenerate did not reuse the full prompt prefix");
     }
     return failures;
+}
+
+// RAM-streamed QSA and VRAM PPL cross-check via Generation Engine prompt_logprobs on the exact
+// first disjoint window (tokens[0..context), scored targets 1..context-1, 65,535 tokens), matching
+// ninfer-perplexity's mean_nll / exp(mean_nll) convention. Env-driven; not part of `all`.
+int scenario_stream_ppl(const char* artifact, std::uint32_t lookahead) {
+    const std::string mode = [] {
+        const char* v = std::getenv("NINFER_QSA_PPL_MODE");
+        return v != nullptr ? std::string(v) : std::string("stream");
+    }();
+    const bool sparse_prefill = env_u32("NINFER_QSA_PPL_SPARSE", 0) != 0;
+    const std::uint32_t kv_resident = env_u32("NINFER_QSA_PPL_KV_RESIDENT", 16384);
+    const std::uint32_t context = env_u32("NINFER_QSA_PPL_CONTEXT", 65536);
+    const char* text_env = std::getenv("NINFER_QSA_PPL_TEXT");
+    const std::string text_path = text_env != nullptr && *text_env != '\0'
+                                      ? text_env
+                                      : "/run/media/cz/Files3/temp_script/qsa_64k_matrix/wikitext-00-01.txt";
+    std::ifstream in(text_path, std::ios::binary);
+    if (!in) { return check(false, "cannot open PPL text file: " + text_path); }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    ninfer::EngineOptions options;
+    options.artifact_path          = artifact;
+    options.qwen38_27b_qsa         = mode != "dense";
+    options.max_context            = context;
+    options.kv_capacity            = ninfer::KvCapacityPolicy::explicit_capacity(context);
+    options.kv_cache               = ninfer::KvCacheStorage::BFloat16;
+    options.kv_cache_automatic     = false;
+    options.prefill_chunk          = 1024;
+    options.max_concurrency        = 1;
+    options.max_pending_requests   = 2;
+    options.speculative.backend    = ninfer::SpeculativeBackend::None;
+    options.enable_vision          = false;
+    options.cuda_graph_mode        = ninfer::CudaGraphMode::Off;
+    options.prompt_logprobs        = true;
+    options.qsa_top_blocks         = mode == "dense" ? 0U : 512U;
+    options.qsa_prefill            = sparse_prefill && mode != "dense";
+    options.qsa_lookahead_distance = mode == "dense" ? 0U : lookahead;
+    if (mode == "stream") {
+        options.context_cache.enabled = true;
+        options.context_cache.mode    = ninfer::ContextCacheMode::Qsa;
+        options.kv_resident_positions = kv_resident;
+        options.context_cache.host_cache_budget_bytes.reset();
+    } else if (mode == "vram") {
+        options.context_cache.enabled = false;
+        options.context_cache.mode    = ninfer::ContextCacheMode::Hybrid;
+        options.kv_resident_positions = 0;
+    } else if (mode == "dense") {
+        options.context_cache.enabled = false;
+        options.context_cache.mode    = ninfer::ContextCacheMode::Hybrid;
+        options.kv_resident_positions.reset();
+    } else {
+        return check(false, "unknown NINFER_QSA_PPL_MODE: " + mode);
+    }
+
+    ninfer::Engine engine(std::move(options));
+    if (!engine.scores_prompts()) { return check(false, "Engine did not enable scores_prompts()"); }
+    const std::vector<ninfer::TokenId> tokens = engine.tokenize_text(text);
+    if (tokens.size() < context) { return check(false, "tokenized text shorter than one window"); }
+    const std::vector<ninfer::TokenId> window(tokens.begin(), tokens.begin() + context);
+
+    ninfer::RequestOptions req;
+    req.execution.requested_output_tokens = 0;
+    req.execution.prompt_logprobs         = true;
+    req.execution.allow_prefix_reuse      = false;
+    req.execution.sampling.temperature    = 0.0F;
+    req.stop.include_model_defaults       = false;
+    const ninfer::GenerationResult out =
+        engine.generate(engine.prepare_tokens(window, false, false, true), req);
+    if (out.prompt_logprobs.size() != context) {
+        return check(false, "prompt_logprobs record count != context window");
+    }
+    double total_nll = 0.0;
+    std::size_t scored = 0;
+    for (std::size_t i = 1; i < context; ++i) {
+        const float lp = out.prompt_logprobs[i].logprob;
+        if (!std::isfinite(lp)) { return check(false, "non-finite prompt_logprobs entry"); }
+        total_nll -= static_cast<double>(lp);
+        ++scored;
+    }
+    const double mean_nll = total_nll / static_cast<double>(scored);
+    const double ppl      = std::exp(mean_nll);
+    std::cout << std::setprecision(12)
+              << "stream-ppl-json {\"ppl\": " << ppl << ", \"mean_nll\": " << mean_nll
+              << ", \"scored_tokens\": " << scored << ", \"input_tokens\": " << tokens.size()
+              << "}" << std::endl;
+    return 0;
 }
 
 } // namespace

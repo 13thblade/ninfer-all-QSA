@@ -604,8 +604,11 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
     if (options.qwen38_27b_qsa && options.kv_resident.value_or(0U) > 0U) {
-        engine_options.context_cache.enabled = true;
-        engine_options.context_cache.mode    = ninfer::ContextCacheMode::Qsa;
+        throw ninfer::product::OptionConflict(
+            {"kv-resident", "qwen38-27b-qsa"},
+            "--qwen38-27b-qsa --kv-resident N > 0 (RAM KV streaming) is not supported by "
+            "ninfer-perplexity causal scoring (Program scoring forbids prefix cache); pass "
+            "--kv-resident 0 for non-streamed QSA scoring");
     }
     engine_options.max_context      = options.context;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
