@@ -85,8 +85,8 @@ struct Options {
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
-    std::uint32_t host_kv_resident = 0;
-    std::string kv_ssd_dir;
+    std::uint32_t qsa_lookahead_distance = 0;
+    bool qsa_prefill = false;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
     ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
@@ -144,7 +144,8 @@ std::string usage_text() {
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
            "       [--tensor-attention heads|positions] [--invariant-attention]\n"
-           "       [--qwen38-27b-qsa] [--qsa-top-blocks N]\n"
+           "       [--qwen38-27b-qsa] [--qsa-top-blocks N] [--qsa-prefill]\n"
+           "       [--qsa-lookahead off|l-4|l-8]\n"
            "       [--expert-placement contiguous|hot]\n"
            "       [--tensor-parallel-transport auto|host|peer-read|peer-write]\n"
            "       [--tensor-parallel-prompt-partials fp32|bf16|int8]\n"
@@ -157,8 +158,7 @@ std::string usage_text() {
            "       [--ngram-io buffered|direct|mmap] [--ngram-io-depth N] [--ngram-ram-mib N]\n"
            "       [--ngram-hot-profile PATH] [--no-ngram-table] [--ngram-dedupe on|off]\n"
            "       [--iq1m-experts matrix|vector] [--bos-expert-guard] (DeepSeek-V4.1-Flash-1214)\n"
-           "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
-           "       [--hostKV-resident N|auto] [--kv-ssd-dir PATH]  (Qwen3.8-27B QSA)\n"
+           "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next, or QSA RAM window)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
@@ -363,6 +363,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (ninfer::product::parse_qsa_top_blocks_option(
                        option, out.qsa_top_blocks,
                        [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_qsa_lookahead_option(
+                       option, out.qsa_lookahead_distance,
+                       [&] { return value(option.data()); })) {
+        } else if (ninfer::product::switch_option(option, "qsa-prefill",
+                                                  [&](bool on) { out.qsa_prefill = on; })) {
         } else if (option == "--expert-residency") {
             const std::string residency(value("--expert-residency"));
             if (residency == "device") {
@@ -390,10 +395,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
-        } else if (ninfer::product::parse_host_kv_resident_option(
-                       option, out.host_kv_resident, [&] { return value(option.data()); })) {
-        } else if (ninfer::product::parse_kv_ssd_dir_option(
-                       option, out.kv_ssd_dir, [&] { return value(option.data()); })) {
+
         } else if (ninfer::product::parse_loop_kv_option(
                        option, out.loop_kv, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_depth_option(
@@ -591,6 +593,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.invariant_attention           = options.invariant_attention;
     engine_options.qwen38_27b_qsa                = options.qwen38_27b_qsa;
     engine_options.qsa_top_blocks            = options.qsa_top_blocks;
+    engine_options.qsa_prefill               = options.qsa_prefill;
+    engine_options.qsa_lookahead_distance    = options.qsa_lookahead_distance;
     engine_options.expert_residency              = options.expert_residency;
     engine_options.expert_cache_bytes            = options.expert_cache_bytes;
     engine_options.hybrid_experts                = options.hybrid_experts;
@@ -599,8 +603,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
-    engine_options.host_kv_resident_positions    = options.host_kv_resident;
-    engine_options.kv_ssd_dir                    = options.kv_ssd_dir;
+    if (options.qwen38_27b_qsa && options.kv_resident.value_or(0U) > 0U) {
+        engine_options.context_cache.enabled = true;
+        engine_options.context_cache.mode    = ninfer::ContextCacheMode::Qsa;
+    }
     engine_options.max_context      = options.context;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
     engine_options.kv_cache         = options.kv;

@@ -15,13 +15,13 @@ namespace ninfer::product {
 
 // The help lines, in the 32-column layout of ninfer's and ninfer-serve's help.
 inline constexpr const char* kKvResidentHelp =
-    "  --kv-resident N|all|auto      Qwen4/Flash-Next: positions of each sparse-\n"
-    "                                attention layer's KV a sequence keeps on the GPU;\n"
-    "                                a longer context keeps that KV in pinned RAM and\n"
-    "                                the GPU the blocks it reads, freeing memory for\n"
-    "                                experts (auto: 32768 with host or disk experts,\n"
-    "                                all with TP or sealed KV, auto-fit for device\n"
-    "                                experts)\n";
+    "  --kv-resident N|all|auto      Qwen4/Flash-Next, or Qwen3.8-27B with --qwen38-27b-qsa: positions\n"
+    "                                of each sparse-attention layer's KV kept on the GPU. For\n"
+    "                                QSA-27B, N > 0 selects RAM KV streaming (pinned host KV is\n"
+    "                                authoritative, max-concurrency <= 32, window must fit\n"
+    "                                --max-context); 0 or all disables streaming. Flash-Next:\n"
+    "                                auto defaults to 32768 with host/disk experts, all with\n"
+    "                                TP or sealed KV, auto-fit with device experts)\n";
 
 // Applies `option` when it is --kv-resident, taking its argument from `value()`; false leaves it
 // to the caller.
@@ -30,7 +30,7 @@ bool parse_kv_resident_option(std::string_view option, std::optional<std::uint32
                               Value&& value) {
     if (option != "--kv-resident") { return false; }
     const std::string text(value());
-    if (text == "all") {
+    if (text == "all" || text == "0") {
         out = 0;
     } else if (text == "auto") {
         out.reset();
@@ -39,8 +39,8 @@ bool parse_kv_resident_option(std::string_view option, std::optional<std::uint32
         const auto [end, error] =
             std::from_chars(text.data(), text.data() + text.size(), positions);
         if (error != std::errc{} || end != text.data() + text.size() || positions == 0) {
-            throw std::invalid_argument("--kv-resident takes a positive position count, all or "
-                                        "auto");
+            throw std::invalid_argument("--kv-resident takes a position count (0 or all keep "
+                                        "every position resident), or auto");
         }
         out = positions;
     }

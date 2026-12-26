@@ -50,7 +50,7 @@ class FakeGGUF:
         drop: tuple[str, ...] = (),
     ) -> None:
         self.path = "fake-qsa-27b.gguf"
-        self.kv = dict(gguf_blocks.EXPECTED_HEADER)
+        self.kv = dict(gguf_blocks.QWEN3_8_27B.header())
         self.kv["qwen35.block_count"] = LAYERS + (1 if mtp else 0)
         if qsa:
             self.kv.update(qsa_gguf.QSA_HEADER)
@@ -82,8 +82,11 @@ class FakeGGUF:
         self.data_bytes_available = 1 << 40
 
     def read_direct(self, name: str) -> np.ndarray:
-        # The fork stores every indexer tensor as F32 (norms as 1 + w).
+        # Indexer tensors are stored as F32 with norms as 1 + w.
         return np.full(self.tensors[name].shape, 3.0, dtype=np.float32)
+
+    def truncated(self) -> bool:
+        return False
 
 
 def test_qsa_adds_exactly_80_f32_indexer_tensors():

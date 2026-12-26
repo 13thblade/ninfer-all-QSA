@@ -52,15 +52,14 @@ struct Options {
     bool qwen38_27b_qsa                      = false;
     // Qwen3.8-27B with --qwen38-27b-qsa: --qsa-top-blocks, the history a QSA query sees.
     std::uint32_t qsa_top_blocks         = 0;
+    bool qsa_prefill                     = false;
+    std::uint32_t qsa_lookahead_distance = 0;
     // Qwen3.8-Flash-Next: where the expert banks live, and where its n-gram table comes from.
     ninfer::ExpertResidency expert_residency = ninfer::ExpertResidency::Device;
     std::optional<std::uint64_t> expert_cache_bytes;
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
-    // Qwen3.8-27B QSA SSD KV tier: --hostKV-resident and --kv-ssd-dir.
-    std::uint32_t host_kv_resident_positions = 0;
-    std::string kv_ssd_dir;
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)

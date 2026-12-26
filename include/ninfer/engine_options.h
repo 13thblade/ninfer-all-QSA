@@ -246,6 +246,7 @@ struct DiagnosticObserver {
 enum class ContextCacheMode : std::uint8_t {
     Legacy,
     Hybrid,
+    Qsa,
 };
 
 // Hybrid-mode tuning. Every field is optional: Engine construction derives the unset ones from
@@ -748,6 +749,18 @@ struct EngineOptions {
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
+    // --qwen38-27b-qsa: run Qwen3.8-27B's full-attention layers through the QSA sparse block
+    // indexer route. Off by default: without it a QSA artifact runs upstream dense attention.
+    bool qwen38_27b_qsa = false;
+    // --qsa-top-blocks: history blocks (four tokens each) each QSA query selects; 0 uses the
+    // artifact's budget (512). Valid range when non-zero: 1..ops::kQsaTopBlocksMax (65536).
+    std::uint32_t qsa_top_blocks = 0;
+    // --qsa-prefill: run prefill on the QSA sparse branch too (lossy option, default off keeps
+    // prefill dense while decode/verify use sparse attention).
+    bool qsa_prefill = false;
+    // --qsa-lookahead: selection lookahead distance in layers: 0 off (default), 4 (l-4), 8 (l-8).
+    // 0/off, 4/l-4, 8/l-8 on the command line. Approximate selection, off by default.
+    std::uint32_t qsa_lookahead_distance = 0;
     // MiB of one device pool that holds every sequence's context-sized KV (the full-attention or
     // compressed rows) of the families with a core of their own: a request is granted the pages
     // of its prompt, output and drafts at admission and waits in the queue while they are not
@@ -759,11 +772,11 @@ struct EngineOptions {
     // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
     // 176 MiB); the block selection follows the stored keys.
     QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32;
-    // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
-    // device memory. A longer context streams those layers: their KV lives in pinned host memory
-    // and the device keeps the blocks the indexer selected most recently, which leaves the rest
-    // of the device memory to the expert cache. Unset: kDefaultKvResidentPositions with host or
-    // disk experts, every position with device experts; 0 keeps every position.
+    // Flash-Next / Qwen4, or Qwen3.8-27B with --qwen38-27b-qsa: positions of each sparse-attention
+    // layer's KV a sequence keeps in device memory (for QSA-27B: the decode/verify pool window;
+    // the authoritative KV lives in pinned host memory). Under QSA-27B, 0/unset keeps every
+    // position non-streamed (Hybrid prefix cache); a positive value selects RAM KV streaming.
+    // Flash-Next auto defaults: kDefaultKvResidentPositions with host/disk experts, resident otherwise.
     std::optional<std::uint32_t> kv_resident_positions;
     std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
     // Past the model's native window (max_position_embeddings), up to four times it: positions run

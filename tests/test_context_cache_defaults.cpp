@@ -331,54 +331,156 @@ int main() {
         failures += check(rejected, "a Host budget below one snapshot was accepted");
     }
 
-    // The QSA sparse branch under the hybrid prefix cache: --kv-resident's pinned host KV does
-    // not change the hybrid budget. The slab pool keeps its default, no Legacy Host pools coexist
-    // with it, and every lane keeps one private continuation.
+    const auto rejected = [](ninfer::EngineOptions options) {
+        try {
+            (void)normalize_engine_options(std::move(options));
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    using ninfer::ContextCacheMode;
+
+    // Native non-QSA defaults and concurrency are untouched.
     {
         EngineOptions options;
-        options.max_concurrency           = 2;
+        const EngineOptions out = normalize_engine_options(options);
+        failures += check(out.context_cache.mode == ContextCacheMode::Legacy &&
+                              out.context_cache.enabled,
+                          "non-QSA default context cache must stay Legacy enabled");
+        options.max_concurrency = 33;
+        failures += check(normalize_engine_options(options).max_concurrency == 33U,
+                          "QSA 32-lane gate leaked onto native non-QSA concurrency");
+        options                        = EngineOptions{};
+        options.context_cache.mode     = ContextCacheMode::Qsa;
+        failures += check(rejected(options), "non-QSA accepted ContextCacheMode::Qsa");
+        options                        = EngineOptions{};
+        options.qsa_lookahead_distance = 4;
+        failures += check(rejected(options), "non-QSA accepted qsa_lookahead_distance");
+        options                        = EngineOptions{};
+        options.qsa_prefill            = true;
+        failures += check(rejected(options), "non-QSA accepted qsa_prefill");
+        options                        = EngineOptions{};
+        options.qsa_top_blocks         = 512;
+        failures += check(rejected(options), "non-QSA accepted qsa_top_blocks");
+    }
+
+    // Non-streamed QSA under Hybrid (including --kv-resident 0/unset).
+    {
+        EngineOptions options;
         options.qwen38_27b_qsa            = true;
-        options.kv_resident_positions     = 8192;
-        options.context_cache.mode        = ninfer::ContextCacheMode::Hybrid;
+        options.max_concurrency           = 2;
+        options.context_cache.mode        = ContextCacheMode::Hybrid;
+        options.kv_resident_positions     = 0;
         const EngineOptions normalized    = normalize_engine_options(options);
         const ninfer::ContextCacheOptions& out = normalized.context_cache;
         failures +=
-            check(out.host_cache_budget_bytes == ninfer::kDefaultHybridHostCacheBytes &&
+            check(out.mode == ContextCacheMode::Hybrid &&
+                      out.host_cache_budget_bytes == ninfer::kDefaultHybridHostCacheBytes &&
                       out.host_kv_capacity_bytes == 0 && out.host_state_slots == 0 &&
                       out.max_private_continuations == 2U && out.max_shared_prefixes == 0U &&
-                      out.device_state_slots == 4U,
-                  "QSA + hybrid + --kv-resident did not keep the hybrid budget and lane capacities");
+                      out.device_state_slots == 4U && out.endpoint_anchors == false,
+                  "non-streamed QSA Hybrid lost hybrid budget or lane capacities");
+        options.kv_resident_positions.reset();
+        failures += check(normalize_engine_options(options).context_cache.mode ==
+                              ContextCacheMode::Hybrid,
+                          "QSA Hybrid without --kv-resident left Hybrid mode");
+        // A positive kv_resident window selects RAM streaming (Qsa mode) deterministically.
+        options.kv_resident_positions = 8192;
+        failures += check(normalize_engine_options(options).context_cache.mode ==
+                              ContextCacheMode::Qsa,
+                          "positive kv_resident_positions did not select ContextCacheMode::Qsa");
     }
 
-    // QSA under the Legacy cache keeps exactly one conversation: the lane's indexer planes (and,
-    // under --kv-resident, its pinned host KV) live in per-Program state the Legacy StateImage
-    // does not carry, so the catalog is clamped to one Device slot, one private continuation,
-    // no shared prefixes and no anchors, whatever the concurrency is.
+    // QSA RAM streaming (ContextCacheMode::Qsa with positive kv_resident).
     {
         EngineOptions options;
-        options.max_concurrency         = 4;
-        options.qwen38_27b_qsa          = true;
-        options.kv_resident_positions   = 8192;
-        const ninfer::ContextCacheOptions out = normalize_engine_options(options).context_cache;
+        options.qwen38_27b_qsa        = true;
+        options.max_concurrency       = 4;
+        options.context_cache.mode    = ContextCacheMode::Qsa;
+        options.kv_resident_positions = 8192;
+        const EngineOptions normalized    = normalize_engine_options(options);
+        const ninfer::ContextCacheOptions& out = normalized.context_cache;
         failures +=
-            check(out.device_state_slots == 1U && out.max_private_continuations == 1U &&
-                      out.max_shared_prefixes == 0U &&
-                      out.max_long_anchors_per_continuation == 0U &&
-                      out.host_kv_capacity_bytes == 0 && out.host_state_slots == 0,
-                  "QSA + legacy did not clamp the catalog to a single conversation");
+            check(out.mode == ContextCacheMode::Qsa && out.enabled &&
+                      out.max_private_continuations == 4U &&
+                      out.device_state_slots.value_or(0U) >= 4U && out.host_state_slots == 0 &&
+                      out.max_shared_prefixes == 0U && !out.endpoint_anchors &&
+                      !out.kv_lease_growth.value_or(false),
+                  "QSA streamed mode capacities are inconsistent");
+        // Explicit kv_resident > 0 with context cache disabled must be refused, not silently off.
+        options.context_cache.enabled = false;
+        failures += check(rejected(options), "Qsa mode accepted disabled context cache");
     }
 
-    // The same branch cannot spill to the Legacy Host tier: the indexer planes stay in Device
-    // scratch, so any Host budget is refused.
+    // Legacy checkpoint catalog is refused for QSA, including default-constructed mode=Legacy.
     {
         EngineOptions options;
-        options.qwen38_27b_qsa                    = true;
+        options.qwen38_27b_qsa     = true;
+        options.context_cache.mode = ContextCacheMode::Legacy;
+        options.context_cache.enabled = true;
+        failures += check(rejected(options), "QSA accepted enabled Legacy context cache");
+        options                          = EngineOptions{};
+        options.qwen38_27b_qsa           = true;
+        options.context_cache.device_state_slots = 1;
+        failures += check(rejected(options), "QSA default mode=Legacy bypassed Legacy refusal");
+        options.context_cache.device_state_slots = std::nullopt;
+        options.context_cache.mode       = ContextCacheMode::Qsa;
+        failures += check(rejected(options), "Qsa mode without kv_resident_positions was accepted");
+        options.context_cache.mode       = ContextCacheMode::Qsa;
+        options.kv_resident_positions    = 0;
+        failures += check(rejected(options), "Qsa mode with kv_resident=0 was accepted");
+    }
+
+    // Root-only non-streamed QSA (--no-prefix-reuse) is allowed.
+    {
+        EngineOptions options;
+        options.qwen38_27b_qsa           = true;
+        options.context_cache.enabled    = false;
+        options.context_cache.mode       = ContextCacheMode::Hybrid;
+        const EngineOptions normalized   = normalize_engine_options(options);
+        failures += check(!normalized.context_cache.enabled &&
+                              normalized.context_cache.mode == ContextCacheMode::Legacy &&
+                              normalized.context_cache.device_state_slots == 0U &&
+                              !normalized.context_cache.kv_resident_positions,
+                          "QSA root-only did not normalize to disabled root-only mode");
         options.context_cache.host_cache_budget_bytes = 1ULL << 20;
-        bool rejected = false;
-        try {
-            (void)normalize_engine_options(options);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "QSA + legacy accepted a Host cache budget");
+        failures += check(rejected(options), "root-only QSA accepted a Legacy Host budget");
+    }
+
+    // QSA concurrency and lookahead bounds.
+    {
+        EngineOptions options;
+        options.qwen38_27b_qsa     = true;
+        options.context_cache.mode = ContextCacheMode::Hybrid;
+        options.max_concurrency    = 32;
+        failures += check(normalize_engine_options(options).max_concurrency == 32U,
+                          "QSA max_concurrency=32 was rejected");
+        options.max_concurrency = 33;
+        failures += check(rejected(options), "QSA max_concurrency=33 was accepted");
+        for (const std::uint32_t d : {0U, 4U, 8U}) {
+            options.max_concurrency        = 1;
+            options.qsa_lookahead_distance = d;
+            failures += check(normalize_engine_options(options).qsa_lookahead_distance == d,
+                              "valid qsa_lookahead_distance was rejected");
+        }
+        options.qsa_lookahead_distance = 3;
+        failures += check(rejected(options), "qsa_lookahead_distance=3 was accepted");
+    }
+
+    // CausalScoring keeps Qsa streaming only for an explicit Qsa + positive kv_resident request.
+    {
+        EngineOptions options;
+        options.purpose               = ninfer::EnginePurpose::CausalScoring;
+        options.qwen38_27b_qsa        = true;
+        options.context_cache.mode    = ContextCacheMode::Qsa;
+        options.kv_resident_positions = 8192;
+        const EngineOptions out       = normalize_engine_options(options);
+        failures += check(out.context_cache.enabled &&
+                              out.context_cache.mode == ContextCacheMode::Qsa,
+                          "CausalScoring dropped an explicit QSA streaming request");
+        options.context_cache.mode = ContextCacheMode::Hybrid;
+        const EngineOptions nonstream = normalize_engine_options(options);
+        failures += check(!nonstream.context_cache.enabled,
+                          "non-streamed CausalScoring must keep context cache disabled");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

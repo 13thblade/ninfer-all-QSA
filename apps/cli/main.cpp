@@ -429,11 +429,11 @@ int main(int argc, char** argv) {
         engine_options.invariant_attention      = cli.invariant_attention;
         engine_options.qwen38_27b_qsa           = cli.qwen38_27b_qsa;
         engine_options.qsa_top_blocks           = cli.qsa_top_blocks;
+        engine_options.qsa_prefill              = cli.qsa_prefill;
+        engine_options.qsa_lookahead_distance   = cli.qsa_lookahead_distance;
         engine_options.expert_residency              = cli.expert_residency;
         engine_options.ngram_table                   = cli.ngram_table;
         engine_options.kv_resident_positions         = cli.kv_resident_positions;
-        engine_options.host_kv_resident_positions    = cli.host_kv_resident_positions;
-        engine_options.kv_ssd_dir                    = cli.kv_ssd_dir;
         engine_options.expert_cache_bytes            = cli.expert_cache_bytes;
         engine_options.hybrid_experts                = cli.hybrid_experts;
         engine_options.max_context              = cli.max_context;
@@ -483,8 +483,14 @@ int main(int argc, char** argv) {
         engine_options.int4_w4a8                = cli.int4_w4a8;
         engine_options.prefill_cublas_projections = cli.prefill_cublas_projections;
         // One CLI invocation owns exactly one request, so retained cross-request context has no
-        // consumer and must not reserve an extra Device StateImage or run terminal capture.
-        engine_options.context_cache.enabled                = false;
+        // consumer and must not reserve an extra Device StateImage or run terminal capture. A
+        // positive --kv-resident with QSA still opts into RAM KV streaming for that one request.
+        if (cli.qwen38_27b_qsa && cli.kv_resident_positions.value_or(0U) > 0U) {
+            engine_options.context_cache.enabled = true;
+            engine_options.context_cache.mode    = ninfer::ContextCacheMode::Qsa;
+        } else {
+            engine_options.context_cache.enabled = false;
+        }
         engine_options.context_cache.host_state_slots       = 0;
         engine_options.context_cache.host_kv_capacity_bytes = 0;
         engine_options.startup_observer                     = startup_log.observer();

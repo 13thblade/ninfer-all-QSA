@@ -268,20 +268,17 @@ std::string usage_text(const char* argv0) {
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for --max-context\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-           "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
-           "                                sk4v4, sk4v2 or sk2v2;\n"
-           "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
-           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,\n"
-           "                                Muse Glimmer and Mistral 5 Nano\n" +
+           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,
+"
+           "                                sk4v4, sk4v2 or sk2v2;
+"
+           "                                fp16: Flash-Next, Gemma 4, Flint and Muse
+"
+           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,
+"
+           "                                Muse Glimmer and Mistral 5 Nano
+" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
-=======
-           "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
-           "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
-           "                                Inkling 2 (its default)\n" +
-           std::string(product::kKvResidentHelp) + std::string(product::kHostKvResidentHelp) +
-           std::string(product::kLoopKvHelp) +
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
            std::string(product::kLoopDepthHelp) +
            "\n"
            "SPECULATIVE DECODING\n"
@@ -456,8 +453,13 @@ std::string usage_text(const char* argv0) {
            "                                of every full-attention layer; needs the\n"
            "                                artifact's block indexer, one device and no\n"
            "                                tensor parallelism; works with the model's own\n"
-           "                                MTP drafts\n" +
+           "                                MTP drafts. Runs root-only by default or RAM\n"
+           "                                KV streaming with --kv-resident N > 0\n"
+           "  --qsa-prefill                 Qwen3.8-27B with --qwen38-27b-qsa: run prefill\n"
+           "                                on the QSA sparse branch too (approximate;\n"
+           "                                default: prefill stays dense)\n" +
            std::string(product::kQsaTopBlocksHelp) +
+           std::string(product::kQsaLookaheadHelp) +
            "  --wddm-evictable-budget       Windows builds: budget against dedicated\n"
            "                                memory, committing arenas at startup\n"
            "\n"
@@ -635,6 +637,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.invariant_attention = on; })) {
         } else if (product::switch_option(arg, "qwen38-27b-qsa",
                                           [&](bool on) { options.qwen38_27b_qsa = on; })) {
+        } else if (product::switch_option(arg, "qsa-prefill",
+                                          [&](bool on) { options.qsa_prefill = on; })) {
         } else if (arg == "--expert-residency") {
             const std::string residency = value(arg);
             if (residency == "device") {
@@ -671,12 +675,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                      [&] { return value(arg); })) {
         } else if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
                                                      [&] { return value(arg); })) {
-        } else if (product::parse_host_kv_resident_option(arg, options.host_kv_resident_positions,
-                                                          [&] { return value(arg); })) {
-        } else if (product::parse_kv_ssd_dir_option(arg, options.kv_ssd_dir,
-                                                    [&] { return value(arg); })) {
+
         } else if (product::parse_qsa_top_blocks_option(arg, options.qsa_top_blocks,
                                                             [&] { return value(arg); })) {
+        } else if (product::parse_qsa_lookahead_option(arg, options.qsa_lookahead_distance,
+                                                       [&] { return value(arg); })) {
         } else if (product::parse_loop_kv_option(arg, options.loop_kv,
                                                  [&] { return value(arg); })) {
         } else if (product::parse_loop_depth_option(arg, options.loop_depth,

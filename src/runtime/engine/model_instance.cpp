@@ -179,6 +179,47 @@ void validate_options(const EngineOptions& options) {
         throw std::invalid_argument("Engine qsa_top_blocks must be at most " +
                                     std::to_string(kQsaMaxBlocks));
     }
+    if (options.qsa_lookahead_distance != 0 && options.qsa_lookahead_distance != 4 &&
+        options.qsa_lookahead_distance != 8) {
+        throw std::invalid_argument("Engine qsa_lookahead_distance must be 0 (off), 4 (l-4) or 8 (l-8)");
+    }
+    if (!options.qwen38_27b_qsa) {
+        if (cache.mode == ContextCacheMode::Qsa) {
+            throw std::invalid_argument(
+                "ContextCacheMode::Qsa requires --qwen38-27b-qsa (only Qwen3.8-27B QSA has a "
+                "streamed KV store)");
+        }
+        if (options.qsa_top_blocks != 0 || options.qsa_prefill ||
+            options.qsa_lookahead_distance != 0) {
+            throw std::invalid_argument(
+                "qsa_top_blocks, qsa_prefill and qsa_lookahead_distance require --qwen38-27b-qsa");
+        }
+    } else {
+        if (options.max_concurrency > 32) {
+            throw std::invalid_argument(
+                "QSA supports max_concurrency up to 32 (native dense allows up to 64)");
+        }
+        if (options.devices.size() > 1 || options.tensor_parallel) {
+            throw std::invalid_argument("QSA runs on one device without tensor parallelism");
+        }
+        if (cache.enabled && cache.mode == ContextCacheMode::Legacy) {
+            throw std::invalid_argument(
+                "QSA does not support the legacy context cache: use ContextCacheMode::Hybrid for "
+                "non-streamed prefix reuse, ContextCacheMode::Qsa with a positive "
+                "kv_resident_positions, or context_cache.enabled = false for root-only runs");
+        }
+        const bool wants_stream = options.kv_resident_positions.value_or(0U) > 0U;
+        if (cache.mode == ContextCacheMode::Qsa && (!cache.enabled || !wants_stream)) {
+            throw std::invalid_argument(
+                "ContextCacheMode::Qsa requires context_cache.enabled = true and a positive "
+                "kv_resident_positions (--kv-resident N > 0)");
+        }
+        if (!cache.enabled && wants_stream) {
+            throw std::invalid_argument(
+                "a positive kv_resident_positions (--kv-resident N > 0) selects RAM streaming and "
+                "cannot be combined with context_cache.enabled = false");
+        }
+    }
 }
 
 // The hybrid index ranks admission sources and values snapshots with the same calibrated
@@ -372,7 +413,8 @@ void adopt_concurrency(EngineOptions& options, std::uint32_t concurrency) {
         options.prefill_stall_round_budget =
             options.prefill_stall_budget_ms == 0 && concurrency > kLeaseGrowthDefaultConcurrency;
     }
-    if (!cache.enabled || cache.mode == ContextCacheMode::Hybrid) {
+    if (!cache.enabled || cache.mode == ContextCacheMode::Hybrid ||
+        cache.mode == ContextCacheMode::Qsa) {
         cache.max_private_continuations = concurrency;
     }
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid &&
@@ -401,9 +443,17 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.enable_vision        = false;
         options.cuda_graph_mode      = CudaGraphMode::Off;
         // No context cache; the families that keep whole state images read the sharing choice
-        // at startup, so it stays resolved.
+        // at startup, so it stays resolved. Exception: an explicit QSA RAM-streamed scoring run
+        // (ContextCacheMode::Qsa with a positive kv_resident_positions) keeps the streamed window
+        // so Program scoring exercises the same RAM streaming path as generation.
+        const ContextCacheMode requested_mode = options.context_cache.mode;
         options.context_cache                    = ContextCacheOptions{.enabled = false};
         options.context_cache.host_cache_sharing = false;
+        if (options.qwen38_27b_qsa && requested_mode == ContextCacheMode::Qsa &&
+            options.kv_resident_positions.value_or(0U) > 0U) {
+            options.context_cache.enabled = true;
+            options.context_cache.mode    = ContextCacheMode::Qsa;
+        }
         break;
     default:
         throw std::invalid_argument("Engine purpose is invalid");
@@ -472,59 +522,53 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         // the streamed tier keeps one.
         throw std::invalid_argument("direct grafts require the legacy context cache");
     }
-    if (options.qwen38_27b_qsa && cache.enabled && cache.mode == ContextCacheMode::Legacy) {
-        // The sparse branch keeps its per-layer indexer planes per lane, and under
-        // --kv-resident the authoritative pinned KV copy, in per-Program state that the
-        // Legacy StateImage does not carry. A catalogued continuation can therefore resume
-        // only while it still owns the lane admission will give it (the lowest free one):
-        // one conversation's own next turn, which is the reuse that matters (a prompt that
-        // only grows) and the only one the lane's planes can support without being repooled.
-        // Keep exactly that much of the catalog:
-        //  - one Device checkpoint slot, no Host or disk tier: a spilled continuation would come
-        //    back beside a lane another sequence has since repooled;
-        //  - no anchors and no shared prefixes: every one of them restores a state image at a
-        //    frontier the lane's planes have already passed;
-        //  - no stop-string hold images, for the same reason (a hold rewinds the state).
-        // Under the hybrid cache the indexer planes ride in the StateImage (pooled keys, live
-        // tail, tail axes), so a snapshot carries the QSA state out and a resume lands it back;
-        // that shape falls through to the generic hybrid normalization below.
-        if (cache.host_cache_budget_bytes || cache.host_cache_auto) {
+    // QSA mode and capacity normalization: Legacy is never entered, `Qsa` mode and a positive
+    // --kv-resident window go together, and disabling the cache leaves root-only non-streamed
+    // execution (internal disabled marker mode Legacy with enabled=false).
+    if (options.qwen38_27b_qsa) {
+        if (options.max_concurrency > 32) {
             throw std::invalid_argument(
-                "the QSA sparse branch cannot spill its one conversation to a Host cache: the "
-                "indexer planes stay in Device scratch");
+                "--qwen38-27b-qsa supports --max-concurrency up to 32 (native dense allows up to 64)");
         }
-        if ((cache.device_state_slots && *cache.device_state_slots > 1) ||
-            (cache.max_private_continuations && *cache.max_private_continuations != 1) ||
-            (cache.max_shared_prefixes && *cache.max_shared_prefixes != 0) ||
-            (cache.max_long_anchors_per_continuation &&
-             *cache.max_long_anchors_per_continuation != 0)) {
+        if (options.qsa_lookahead_distance != 0 && options.qsa_lookahead_distance != 4 &&
+            options.qsa_lookahead_distance != 8) {
+            throw std::invalid_argument("--qsa-lookahead takes off/0, l-4/4 or l-8/8");
+        }
+        const bool wants_stream = options.kv_resident_positions.value_or(0U) > 0U;
+        if (!cache.enabled) {
+            if (wants_stream || cache.mode == ContextCacheMode::Qsa) {
+                throw std::invalid_argument(
+                    "--kv-resident N > 0 / ContextCacheMode::Qsa selects RAM KV streaming and "
+                    "cannot be combined with disabled prefix reuse (--no-prefix-reuse); use "
+                    "--kv-resident 0 (or omit it) for non-streamed root-only QSA");
+            }
+            options.kv_resident_positions.reset();
+        } else {
+            if (cache.mode == ContextCacheMode::Legacy) {
+                throw std::invalid_argument(
+                    "--qwen38-27b-qsa does not support ContextCacheMode::Legacy (the checkpoint "
+                    "catalog): use ContextCacheMode::Hybrid (default for non-streamed QSA), "
+                    "ContextCacheMode::Qsa with kv_resident_positions > 0, or "
+                    "context_cache.enabled = false");
+            }
+            if (cache.mode == ContextCacheMode::Qsa && !wants_stream) {
+                throw std::invalid_argument(
+                    "ContextCacheMode::Qsa requires a positive kv_resident_positions "
+                    "(--kv-resident N > 0); pass 0/unset with ContextCacheMode::Hybrid for "
+                    "non-streamed QSA");
+            }
+            if (wants_stream) { cache.mode = ContextCacheMode::Qsa; }
+        }
+    } else {
+        if (cache.mode == ContextCacheMode::Qsa) {
             throw std::invalid_argument(
-                "the QSA sparse branch retains one conversation beside its indexer scratch: the "
-                "context cache accepts one Device state slot, one private continuation, no "
-                "shared prefixes and no long anchors");
+                "ContextCacheMode::Qsa is only available with qwen38_27b_qsa");
         }
-        cache.device_state_slots                = 1;
-        cache.max_private_continuations         = 1;
-        cache.max_shared_prefixes               = 0;
-        cache.max_long_anchors_per_continuation = 0;
-        cache.host_state_slots                  = 0;
-        cache.host_kv_capacity_bytes            = 0;
-        cache.max_cache_markers_per_request     = 0;
-        cache.disk_kv_path.clear();
-        cache.disk_kv_restore       = false;
-        cache.disk_kv_directstorage = false;
-        cache.rolling_retention            = false;
-        cache.release_diverged_checkpoints = false;
-        cache.thorough_admission_search    = false;
-        cache.recency_eviction             = false;
-        cache.value_aware_demote           = false;
-        cache.kv_lease_growth              = false;
-        cache.automatic_long_anchors       = false;
-        cache.branch_anchors               = false;
-        cache.endpoint_anchors             = false;
-        cache.progress_anchor_tokens       = 0;
-        cache.stop_hold_images             = false;
-        return options;
+        if (options.qsa_top_blocks != 0 || options.qsa_prefill ||
+            options.qsa_lookahead_distance != 0) {
+            throw std::invalid_argument(
+                "qsa_top_blocks, qsa_prefill and qsa_lookahead_distance require qwen38_27b_qsa");
+        }
     }
     if (cache.enabled && cache.mode == ContextCacheMode::Qsa) {
         // The streamed tier keeps its own image store: the Host budget sizes that store (a lane's
@@ -555,6 +599,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.stop_hold_images                  = false;
         cache.endpoint_anchors                  = false;
         cache.progress_anchor_tokens            = 0;
+        cache.kv_lease_growth                   = false;
         // The private catalog is bookkeeping on this tier -- one continuation per lane, the
         // resume itself comes from the lane's retention or the store -- but the Program still
         // binds a sequence to a catalog slot and sizes its KV address space from the count, so
@@ -1235,7 +1280,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             return std::ranges::all_of(spare, [](std::int64_t bytes) { return bytes >= 0; });
         };
         std::uint32_t fitted = 1;
-        std::uint32_t last   = options.max_concurrency;
+        std::uint32_t last   = options.qwen38_27b_qsa
+                                   ? std::min(options.max_concurrency, 32U)
+                                   : options.max_concurrency;
         while (fitted < last) {
             const std::uint32_t middle = fitted + (last - fitted + 1U) / 2U;
             if (fits(middle)) {
@@ -1523,10 +1570,6 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // Publishing that shape to the options the Engine keeps — and to the frontend grid built
     // before the plan existed — keeps the reported options, the ResourceManager and the Program
     // on the same capacity instead of a silently divergent default.
-    if (!sequence.stream_warning().empty()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s",
-                           sequence.stream_warning().c_str());
-    }
     EngineOptions resolved = options;
     resolved.context_cache = sequence.context_cache_options();
     instance->frontend.publish_long_anchor_limit(

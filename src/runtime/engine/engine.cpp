@@ -2657,7 +2657,8 @@ void Engine::clear_context_cache() {
         [&](auto& core) {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::QsaGenerationCore>>) {
                 core->clear_context_cache(
                     [&](const std::string& path) { impl_->spill_guard.claim(path); });
             } else {
@@ -2730,7 +2731,8 @@ ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::QsaGenerationCore>>) {
                 return core->suspend(auto_resume);
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2745,7 +2747,8 @@ ResidencyStatus Engine::resume() {
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::QsaGenerationCore>>) {
                 return core->resume();
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2760,7 +2763,8 @@ ResidencyStatus Engine::residency() const {
         [&](const auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::QsaGenerationCore>>) {
                 return core->residency();
             } else {
                 return ResidencyStatus{};

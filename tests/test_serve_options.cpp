@@ -387,17 +387,12 @@ int main() {
                           parse({"ninfer-serve", "model.ninfer", "--kv-resident", "0"})
                                   .kv_resident_positions == 0U,
                       "server did not preserve --kv-resident");
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     failures += check(
         parse({"ninfer-serve", "model.ninfer", "--kv-page-budget", "150"}).kv_page_budget_mib ==
                 150 &&
             parse({"ninfer-serve", "model.ninfer"}).kv_page_budget_mib == 0,
         "Inkling KV pages must be opt-in");
-    for (const auto* value : {"0", "nan", "auto1"}) {
-=======
-    for (const auto* value : {"nan", "auto1"}) {
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
-        bool rejected = false;
+    for (const auto* value : {"nan", "auto1"}) {        bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--kv-resident", value}); }
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid --kv-resident");
@@ -449,6 +444,77 @@ int main() {
                                     "--kv-resident", "16384"})
                                   .context_cache.mode == ninfer::ContextCacheMode::Qsa,
                           "QSA --kv-resident all/0 must run hybrid, a positive window the store");
+    }
+
+    {
+        // QSA lookahead option: off/0, l-4/4, l-8/8; default off; invalid spellings refused.
+        failures += check(parse({"ninfer-serve", "model.ninfer"}).qsa_lookahead_distance == 0U,
+                          "QSA lookahead is not off by default");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                 "--qsa-lookahead", "l-4"}).qsa_lookahead_distance == 4U &&
+                              parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                     "--qsa-lookahead", "l-8"}).qsa_lookahead_distance == 8U &&
+                              parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                     "--qsa-lookahead", "off"}).qsa_lookahead_distance == 0U &&
+                              parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                     "--qsa-lookahead", "0"}).qsa_lookahead_distance == 0U,
+                          "server did not parse --qsa-lookahead values");
+        failures += check(make_engine_options(
+                              parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                     "--qsa-lookahead", "l-8"})).qsa_lookahead_distance == 8U,
+                          "--qsa-lookahead did not reach EngineOptions");
+        for (const auto* value : {"l-7", "2", "L-4", ""}) {
+            bool rejected = false;
+            try {
+                (void)parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                             "--qsa-lookahead", value});
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "server accepted an invalid --qsa-lookahead value");
+        }
+        bool lookahead_dense_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--qsa-lookahead", "l-4"});
+        } catch (const std::invalid_argument&) { lookahead_dense_rejected = true; }
+        failures += check(lookahead_dense_rejected,
+                          "server accepted --qsa-lookahead without --qwen38-27b-qsa");
+
+        // QSA non-streaming defaults to Hybrid; legacy catalog flags cannot sneak into Legacy.
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa"})
+                                  .context_cache.mode == ninfer::ContextCacheMode::Hybrid,
+                          "non-streamed QSA did not default to Hybrid");
+        for (const auto* flag : {"--device-state-slots", "--host-state-slots",
+                                 "--context-cache-policy"}) {
+            bool rejected = false;
+            const char* arg_value = std::string_view(flag) == "--context-cache-policy" ? "rolling"
+                                                                                      : "1";
+            try {
+                (void)parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                             flag, arg_value});
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected,
+                              "QSA accepted a legacy catalog flag that selects Legacy mode");
+        }
+        bool catalog_stream_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                         "--kv-resident", "16384", "--host-state-slots", "4"});
+        } catch (const std::invalid_argument&) { catalog_stream_rejected = true; }
+        failures += check(catalog_stream_rejected,
+                          "QSA streaming accepted a legacy host-state-slots flag");
+
+        bool stream_no_reuse_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                         "--kv-resident", "16384", "--no-prefix-reuse"});
+        } catch (const std::invalid_argument&) { stream_no_reuse_rejected = true; }
+        failures += check(stream_no_reuse_rejected,
+                          "server combined positive --kv-resident with --no-prefix-reuse");
+
+        const auto root_only = parse({"ninfer-serve", "model.ninfer", "--qwen38-27b-qsa",
+                                      "--no-prefix-reuse"});
+        failures += check(!root_only.context_cache.enabled &&
+                              root_only.kv_resident_positions.value_or(0U) == 0U,
+                          "QSA --no-prefix-reuse must allow non-streamed root-only");
     }
     // --loop-kv: per-pass (lossless) by default, each lossy mode reaching the Engine.
     failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer"})).loop_kv ==

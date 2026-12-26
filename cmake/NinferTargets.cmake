@@ -190,11 +190,7 @@ function(ninfer_runtime_dll_list out_var)
   if(WIN32 AND DEFINED FFMPEG_VCPKG_TREE)
     foreach(_ninfer_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
       "swresample-*.dll" "z.dll" "libz.dll" "zlib1.dll" "zlib.dll")
-=======
-      "swresample-*.dll" "libcurl*.dll" "zlib*.dll" "z.dll")
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
       file(GLOB _ninfer_dlls "${FFMPEG_VCPKG_TREE}/bin/${_ninfer_dll_glob}")
       list(APPEND _list ${_ninfer_dlls})
     endforeach()

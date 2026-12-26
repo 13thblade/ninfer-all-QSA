@@ -383,15 +383,20 @@ std::string serve_usage_text(const char* argv0) {
            "                                model's native window)\n"
            "  --qwen38-27b-qsa              Qwen3.8-27B: run the QSA sparse attention branch\n"
            "                                of every full-attention layer; needs the\n"
-           "                                artifact's block indexer, one device and no\n"
-           "                                tensor parallelism; works with the model's own\n"
-           "                                MTP drafts\n"
+           "                                artifact's block indexer, one device, no tensor\n"
+           "                                parallelism and max-concurrency 1..32; works\n"
+           "                                with the model's own MTP drafts. Uses the\n"
+           "                                hybrid prefix cache by default, RAM KV streaming\n"
+           "                                with --kv-resident N > 0, or root-only with\n"
+           "                                --no-prefix-reuse; the legacy checkpoint catalog\n"
+           "                                is refused\n"
            "  --qsa-prefill                 Qwen3.8-27B with --qwen38-27b-qsa: run prefill\n"
-           "                                on the QSA sparse branch too (default: prefill\n"
-           "                                stays dense). Either branch reads the staged\n"
-           "                                layer, never the --kv-resident decode pool.\n"
-           "                                Overrides NINFER_QSA_DENSE_PREFILL\n" +
+           "                                on the QSA sparse branch too (approximate;\n"
+           "                                default: prefill stays dense). Either branch\n"
+           "                                reads the staged layer, never the --kv-resident\n"
+           "                                decode pool\n" +
            std::string(product::kQsaTopBlocksHelp) +
+           std::string(product::kQsaLookaheadHelp) +
            "  --wddm-evictable-budget       Windows builds: budget against dedicated\n"
            "                                memory, committing arenas at startup\n"
            "\n"
@@ -451,20 +456,17 @@ std::string serve_usage_text(const char* argv0) {
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
-           "                                sk4v4, sk4v2 or sk2v2;\n"
-           "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
-           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,\n"
-           "                                Muse Glimmer and Mistral 5 Nano\n" +
+           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,
+"
+           "                                sk4v4, sk4v2 or sk2v2;
+"
+           "                                fp16: Flash-Next, Gemma 4, Flint and Muse
+"
+           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,
+"
+           "                                Muse Glimmer and Mistral 5 Nano
+" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
-=======
-           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
-           "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
-           "                                Inkling 2 (its default)\n" +
-           std::string(product::kKvResidentHelp) + std::string(product::kHostKvResidentHelp) +
-           std::string(product::kLoopKvHelp) +
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
            std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
@@ -751,14 +753,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
            "                                requests, each up to SIZE (512K, 20M; at most\n"
            "                                256M); default 0 refuses every URL\n"
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-           "  --media-live-mib N            all live prepared media payloads, and so one\n"
-           "                                request's (default 2048)\n"
-=======
-           "  --media-live-mib N            all live prepared media payloads (default 12288;\n"
-           "                                sized to a 1M-context equivalent, and it is an\n"
-           "                                accounting ceiling, not a startup reservation)\n"
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
+           "  --media-live-mib N            all live prepared media payloads, and so one
+"
+           "                                request's (default 2048)
+"
            "  --media-preprocess-threads N  media preprocessing workers (default 0: auto, at\n"
            "                                most 16)\n"
            "\n"
@@ -1613,16 +1611,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
         }
-        if (product::parse_host_kv_resident_option(arg, options.host_kv_resident_positions,
-                                                   [&] { return require_value(arg.c_str()); })) {
-            continue;
-        }
-        if (product::parse_kv_ssd_dir_option(arg, options.kv_ssd_dir,
-                                             [&] { return require_value(arg.c_str()); })) {
-            continue;
-        }
         if (product::parse_qsa_top_blocks_option(arg, options.qsa_top_blocks,
                                                  [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_qsa_lookahead_option(arg, options.qsa_lookahead_distance,
+                                                [&] { return require_value(arg.c_str()); })) {
             continue;
         }
         if (product::parse_loop_kv_option(arg, options.loop_kv,
@@ -2336,6 +2330,31 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             {"qwen38-27b-qsa", "use-original-prefix-caching"},
             "--qwen38-27b-qsa runs the hybrid prefix cache and cannot be combined with "
             "--use-original-prefix-caching");
+    }
+    if (options.qwen38_27b_qsa && !options.allow_prefix_reuse && qsa_streamed) {
+        throw product::OptionConflict(
+            {"kv-resident", "no-prefix-reuse"},
+            "--kv-resident N > 0 selects QSA RAM KV streaming and cannot be combined with "
+            "--no-prefix-reuse; use --kv-resident 0 (or omit it) for non-streamed root-only QSA");
+    }
+    if (options.qwen38_27b_qsa && options.context_cache.mode == ContextCacheMode::Legacy &&
+        options.allow_prefix_reuse) {
+        const char* culprit = legacy_cache_flag != nullptr ? legacy_cache_flag : "legacy catalog option";
+        throw std::invalid_argument(
+            std::string("--qwen38-27b-qsa does not support the legacy checkpoint catalog selected by ") +
+            culprit + "; use the default hybrid prefix cache, --kv-resident N > 0 for RAM KV "
+                      "streaming, or --no-prefix-reuse for non-streamed root-only runs");
+    }
+    if (options.qwen38_27b_qsa && qsa_streamed && legacy_cache_flag != nullptr &&
+        std::string_view(legacy_cache_flag) != "--device-state-slots") {
+        throw std::invalid_argument(std::string(legacy_cache_flag) +
+                                    " configures the legacy checkpoint catalog and cannot be "
+                                    "combined with QSA RAM KV streaming (--kv-resident N > 0)");
+    }
+    if (options.qsa_lookahead_distance != 0 && !options.qwen38_27b_qsa) {
+        throw product::OptionConflict(
+            {"qsa-lookahead", "qwen38-27b-qsa"},
+            "--qsa-lookahead requires --qwen38-27b-qsa");
     }
     if (options.qsa_prefill && !options.qwen38_27b_qsa) {
         throw product::OptionConflict(
