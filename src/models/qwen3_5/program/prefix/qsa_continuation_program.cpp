@@ -607,6 +607,14 @@ runtime::ContextTransactionReserveStatus ProgramImpl::qsa_reserve_materializatio
                 ? std::min(capacity, n + (initial_mtp_extent == 0 ? 0U : initial_mtp_extent - 1U))
                 : (speculative_backend == SpeculativeBackend::DFlash ? n : 0U);
         ensure_sequence_kv_mapped(sequence, n, backend_materialized);
+        // activate() starts text_address.committed_frontier at 0. On this host-resident tier the
+        // pinned planes already hold (or restore from the store) the [0, reuse) prefix, and a
+        // whole-prompt resume (reuse == n) runs no suffix prefill commit before Begin/stop paths
+        // call trim_sequence_kv. Publish the resumed prefix frontier on the host-resident address
+        // (host_resident_ commit_frontier explicitly supports frontiers past Device window pages).
+        if (reuse != 0) {
+            text_kv_addresses->commit_frontier(*text_address, reuse);
+        }
 
         RequestControl& request = requests[lane];
         request.grammar         = plan.grammar;

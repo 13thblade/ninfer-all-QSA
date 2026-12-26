@@ -521,6 +521,35 @@ int scenario_stream_cleanup(const char* artifact, std::uint32_t lookahead,
                      std::to_string(warnings) + "): " + detail);
 }
 
+// Whole-prompt snapshot reuse (regenerate the exact same prompt on one lane so the prompt-end
+// snapshot's whole-prompt frontier N equals prompt_tokens and suffix prefill is 0): before the
+// fix, text_address.committed_frontier stayed 0 and Begin trim threw on frontier > committed.
+int scenario_stream_whole_resume(const char* artifact, std::uint32_t lookahead,
+                                 ninfer::KvCacheStorage kv_dtype) {
+    ninfer::EngineOptions options = qsa_options(
+        artifact, ninfer::ContextCacheMode::Qsa, true, 1, 16384, 16384, 512, 2048,
+        std::size_t{2} << 30, lookahead, kv_dtype);
+    ninfer::Engine engine(std::move(options));
+    int failures = 0;
+    for (const std::uint32_t n : {1801U, 2404U}) {
+        const std::vector<ninfer::TokenId> prompt = synthetic_tokens(n, 77 + n);
+        const ninfer::GenerationResult r1 = engine.generate(
+            engine.prepare_tokens(prompt, true, false, true), greedy(8, false, true));
+        const ninfer::GenerationResult r2 = engine.generate(
+            engine.prepare_tokens(prompt, true, false, true), greedy(8, true, true));
+        std::cout << "stream-whole-resume n=" << n << " r1_reused=" << r1.reused_prompt_tokens
+                  << " r2_reused=" << r2.reused_prompt_tokens
+                  << " path=" << static_cast<int>(r2.prefix_reuse_path)
+                  << " gen=" << r2.generated_token_ids.size()
+                  << " content_lps=" << r2.content_logprobs.size() << '\n';
+        failures += check(r2.generated_token_ids.size() == 8,
+                          "whole-prompt regenerate did not produce 8 tokens");
+        failures += check(r2.reused_prompt_tokens >= n,
+                          "whole-prompt regenerate did not reuse the full prompt prefix");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -559,6 +588,9 @@ int main() {
         }
         if (all || scenario == "stream-cleanup") {
             failures += scenario_stream_cleanup(artifact, lookahead, kv_dtype);
+        }
+        if (all || scenario == "stream-whole-resume") {
+            failures += scenario_stream_whole_resume(artifact, lookahead, kv_dtype);
         }
         if (all || scenario == "branches-hybrid") {
             failures += scenario_branches(artifact, ninfer::ContextCacheMode::Hybrid, lookahead,
