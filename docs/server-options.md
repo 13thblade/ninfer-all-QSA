@@ -180,9 +180,9 @@ A broken internal invariant in the Engine worker fails the active and materializ
 
 #### `--prefill-chunk`
 
-`--prefill-chunk N` · **Default** `1024`; `4096` for native MoE experts in host memory or files; up to `4096` for one sequence of Qwen4 or Qwen3.8-Flash-Next with every expert and the KV on one GPU and room for it ([prompt steps](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-steps-of-one-sequence)); `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)); `2048` for Gemma 4, Flint, Inkling 2 and Hy4-Flash, whatever the option says, and for Muse Glimmer, which takes 512 to 4096, each narrower where the card lacks room; `8192` for Mistral 5 Nano with device, host or disk experts, at most the context and halved down to `256` where the card lacks room ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution))
+`--prefill-chunk N` · **Default** `1024`; `4096` for native MoE experts in host memory or files, `16384` for one request of them on one GPU ([measurements](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#prompt-chunks-with-host-and-disk-experts)); up to `4096` for one sequence of Qwen4 or Qwen3.8-Flash-Next with every expert and the KV on one GPU and room for it ([prompt steps](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-steps-of-one-sequence)); `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)); `2048` for Gemma 4, Flint, Inkling 2 and Hy4-Flash, whatever the option says, and for Muse Glimmer, which takes 512 to 4096, each narrower where the card lacks room; `8192` for Mistral 5 Nano with device, host or disk experts, at most the context and halved down to `256` where the card lacks room ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution))
 
-Text-prefill chunk; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+Text-prefill chunk; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). With native MoE experts in host memory or files on one GPU, a chunk above 4096 is a whole number of pieces of that width.
 
 #### `--prefill-tail`
 
@@ -414,7 +414,7 @@ Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncac
 
 #### `--expert-cpu-threads`
 
-`--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, with one usable CPU in eight left free. Under a CPU quota (a container's or a systemd unit's) one GPU's pool takes up to 24 threads, or the quota's share of the cores where that is more, and leaves an eighth of the quota and half a CPU free ([measurements](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)). Pools of several GPUs together take that share. A 16-core/32-thread desktop gives 16 threads, a 10-CPU quota on it 8, a 24-core processor without hyper-threading 21
+`--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, with one usable CPU in eight left free. Under a CPU quota (a container's or a systemd unit's) one GPU's pool takes up to 24 threads, or the quota's share of the cores where that is more, and leaves an eighth of the quota and half a CPU free ([measurements](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)). Pools of several GPUs together take that share. With disk experts one GPU's pool takes at most the cores under one L3 cache, where the processor has several and six or more cores share each ([measurements](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#the-cpu-threads-and-the-processors-caches)). A 16-core/32-thread desktop gives 16 threads (8 for disk experts when it has two dies), a 10-CPU quota on it 8, a 24-core processor without hyper-threading 21
 
 Host or disk experts with a CPU share: `1..256` CPU threads including the caller. On Windows the pool uses at most one thread per physical core in the allowed affinity mask of the calling group, even with an explicit count.
 
@@ -1153,13 +1153,13 @@ Hybrid: new prefill state snapshots per request (`0..64`).
 
 #### `--cache-tap-ladder`
 
-`--cache-tap-ladder N` · **Default** `max(4096, 2 * prefill-chunk)`
+`--cache-tap-ladder N` · **Default** `4096`; `max(4096, 2 * prefill-chunk)` with a given `--prefill-chunk`
 
 Hybrid: history-snapshot ladder base G; flexible taps at `prompt − G·2^k`.
 
 #### `--cache-tap-min-gap`
 
-`--cache-tap-min-gap N` · **Default** `max(1024, prefill-chunk)`
+`--cache-tap-min-gap N` · **Default** `1024`; `max(1024, prefill-chunk)` with a given `--prefill-chunk`
 
 Hybrid: minimum tokens between ladder snapshots.
 

@@ -60,7 +60,10 @@ A device that stops finishing work raises no CUDA error, so the CLI, the HTTP se
 end the process instead: when a wait of any thread for the device, or a probe the process submits
 every 5 s to each device in use, lasts 120 s while no host service answers the device ([Stop the
 server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server) shows the messages). `NINFER_DEVICE_STALL_SECONDS` sets that
-limit in whole seconds, and `0` turns the waits' watch and the probes off. Below its first line the
+limit in whole seconds, and `0` turns the waits' watch and the probes off. On Windows and under WSL2
+a kernel that waits for the host's answer (host and disk experts) also stops after one and a half
+times the limit, 180 s by default, so a process killed inside such a wait gives the card and its
+memory back; a native Linux driver does that itself. Below its first line the
 message lists every wait in progress (the thread, its seconds, the device and the kind of wait),
 each host service of host or disk experts (the sequences its device requested, it prepared and
 completed, the device retired and it released, and what it has done for how many seconds: the step
@@ -336,6 +339,10 @@ formats on your own prompts first.
 
 On Qwen4-35B-A3B UD-IQ1_S (RTX 3090, device experts, 6,000-token prompts, no drafts) one request
 decodes at 179 tok/s with `sk4v4` or `sk2v2` and 185 with `int8`, and four at 399, 398 and 389 in all.
+
+Qwen3.6-35B-A3B on an RTX 5080 16 GB, experts in host memory behind a 3 GiB cache, the default drafts:
+the KV cache holds 974,272 tokens with `sk4v4` and 266,816 with `bf16`; a prompt of 69,931 tokens has
+its first token after 7.4 s and 8.7 s and decodes at 176 and 148 tok/s (December 26, one run each).
 
 Qwen3.5-core models, Flash-Next, Edge0, Qwen4, Flint and Inkling 2 take the three formats, with one
 or many requests, speculation, the context cache, pipeline stages and tensor parallelism by heads. An

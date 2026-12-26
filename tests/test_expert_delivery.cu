@@ -882,10 +882,11 @@ __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, c
 // (`routed` ten of the sixteen experts) leave the CPU its share too and bring in no other layer's
 // bank.
 int cpu_share(DeviceContext& device, bool disk, double share, const std::filesystem::path& path,
-              int routed = 6) {
+              int routed = 6, std::uint64_t staging_bytes = 0) {
     Fixture fixture(disk, path);
     PairEcho echo;
     ExpertDeliveryOptions options;
+    if (staging_bytes != 0) { options.staging_bytes = staging_bytes; }
     options.copy_kernel = copy_kernel;
     options.disk              = disk_reads;
     options.pair_capacity = kPairs;
@@ -1087,6 +1088,21 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
         delivery.grow_cache();
         expect(delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
                "and the slots again");
+    }
+    {
+        // Idle memory changes hands: the slots pay only for what the device lacks.
+        const auto held = delivery.memory().cache_bytes;
+        expect(delivery.give_way(granule) == 0 && delivery.memory().cache_bytes == held,
+               "free memory spares the slots");
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        delivery.set_keep_free_bytes(total);
+        const auto given = delivery.give_way(granule);
+        expect(given >= granule && delivery.memory().cache_bytes == held - given,
+               "without any the slots give way");
+        delivery.set_keep_free_bytes(options.keep_free_bytes);
+        delivery.grow_cache();
+        expect(delivery.memory().cache_slots == kLayers * kExperts, "and come back");
     }
     // A copy that has not landed when the next call starts serves only a later one.
     for (int i = 0; i < 4; ++i) { replay(0, 5); }
@@ -1655,6 +1671,8 @@ int main(int argc, char** argv) {
                 for (auto cache : {0ULL, 6ULL << 20}) { failures += run(device, true, cache, path); }
                 failures += run(device, true, 6ULL << 20, path, true);
                 failures += cpu_share(device, true, 0.5, path);
+                // The share's reads join the last of many parts.
+                failures += cpu_share(device, true, 0.5, path, 6, 4096);
                 failures += lent_banks(device, true, path);
                 failures += span_prefetch(device, true, path);
             }
