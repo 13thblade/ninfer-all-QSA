@@ -197,8 +197,8 @@ int scenario_hybrid_taps(const char* artifact, std::uint32_t lookahead,
     int failures = 0;
     const auto run_pair = [&](const std::string& m1, bool constrained, bool pressure) {
         ninfer::EngineOptions options = qsa_options(
-            artifact, ninfer::ContextCacheMode::Hybrid, true, 1, 8192,
-            constrained ? 4096U : 16384U, 512, std::nullopt, std::size_t{1} << 30, lookahead,
+            artifact, ninfer::ContextCacheMode::Hybrid, true, 1, 4096,
+            constrained ? 4096U : 16384U, 512, std::nullopt, std::size_t{2} << 30, lookahead,
             kv_dtype);
         if (constrained) { options.context_cache.hybrid.device_snapshot_slots = 2; }
         ninfer::Engine engine(std::move(options));
@@ -206,10 +206,13 @@ int scenario_hybrid_taps(const char* artifact, std::uint32_t lookahead,
             engine.generate(engine.prepare(marker_prompt(m1, "Seed question A: list two primes.", true)),
                             greedy(8, false, true));
         (void)seed;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // QSA snapshot restores require the Host replica to be fully written (CopyState::Resident);
+        // a QSA StateImage is ~150 MiB over PCIe, so give async host writes ample time to land.
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
         if (pressure) {
             (void)engine.generate(engine.prepare_tokens(synthetic_tokens(3900, 77), true, false, true),
                                   greedy(4, false, true));
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
         }
         const ninfer::RuntimeStats before = engine.runtime_stats();
         const ninfer::GenerationResult out = engine.generate(
@@ -227,14 +230,18 @@ int scenario_hybrid_taps(const char* artifact, std::uint32_t lookahead,
     {
         ninfer::EngineOptions probe_options = qsa_options(
             artifact, ninfer::ContextCacheMode::Hybrid, true, 1, 8192, 32768, 512, std::nullopt,
-            std::size_t{1} << 30, lookahead, kv_dtype);
+            std::size_t{2} << 30, lookahead, kv_dtype);
         ninfer::Engine probe(std::move(probe_options));
         for (int k = 0; k < 48 && (!m1_aligned || !m1_unaligned); ++k) {
-            const std::string m1 = base_m1 + " extra detail token group " + std::to_string(1000 + k * 13);
+            // Append k extra words so m1's token count (and thus the message-1 boundary F) shifts
+            // across token residues modulo 4; replacing a 4-digit number kept the length constant.
+            std::string extra;
+            for (int j = 0; j <= k % 12; ++j) { extra += " pad"; }
+            const std::string m1 = base_m1 + " extra detail token group" + extra + " end";
             const ninfer::GenerationResult seed = probe.generate(
                 probe.prepare(marker_prompt(m1, "Probe seed question A.", true)), greedy(4, false, true));
             (void)seed;
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
             const ninfer::GenerationResult resume = probe.generate(
                 probe.prepare(marker_prompt(m1, "Probe follow-up question B.", true)),
                 greedy(4, false, true));
@@ -293,15 +300,17 @@ int scenario_hybrid_taps(const char* artifact, std::uint32_t lookahead,
 // StateImage including QSA region) instead of recomputing from root.
 int scenario_stream_store(const char* artifact, std::uint32_t lookahead,
                           ninfer::KvCacheStorage kv_dtype) {
-    ninfer::EngineOptions options = qsa_options(
-        artifact, ninfer::ContextCacheMode::Qsa, true, 2, 16384, 32768, 512, 1536,
-        std::size_t{2} << 30, lookahead, kv_dtype);
-    ninfer::Engine engine(std::move(options));
-
+    int failures = 0;
+    std::vector<ninfer::GenerationResult> resumed;
+    std::vector<std::vector<ninfer::TokenId>> turn2_prompts;
     const std::array<std::vector<ninfer::TokenId>, 3> prompts{
         synthetic_tokens(3201, 21), synthetic_tokens(3301, 22), synthetic_tokens(3403, 23)};
+    {
+        ninfer::EngineOptions options = qsa_options(
+            artifact, ninfer::ContextCacheMode::Qsa, true, 2, 16384, 32768, 512, 1536,
+            std::size_t{2} << 30, lookahead, kv_dtype);
+        ninfer::Engine engine(std::move(options));
 
-    int failures = 0;
     std::array<std::vector<ninfer::TokenId>, 3> ledgers;
     for (std::size_t i = 0; i < 3; ++i) {
         ninfer::RequestOptions req = greedy(12, true, true);
@@ -314,8 +323,6 @@ int scenario_stream_store(const char* artifact, std::uint32_t lookahead,
                   << " reused=" << r.reused_prompt_tokens << '\n';
     }
 
-    std::vector<ninfer::GenerationResult> resumed;
-    std::vector<std::vector<ninfer::TokenId>> turn2_prompts;
     for (std::size_t round = 0; round < 2; ++round) {
         for (std::size_t i = 0; i < 2; ++i) {
             const std::vector<ninfer::TokenId> extra = synthetic_tokens(173 + round * 37, 300 + i);
@@ -334,10 +341,12 @@ int scenario_stream_store(const char* artifact, std::uint32_t lookahead,
         }
     }
 
+    } // main streamed engine destroyed here: frees its ~16 GiB of GPU memory before reference loads
+
     // Root-only non-streamed QSA reference on a separate engine (no cache, no streaming).
     {
         ninfer::EngineOptions ref_options = qsa_options(
-            artifact, ninfer::ContextCacheMode::Hybrid, false, 1, 16384, 32768, 512, std::nullopt,
+            artifact, ninfer::ContextCacheMode::Hybrid, false, 1, 16384, 16384, 512, std::nullopt,
             std::nullopt, lookahead, kv_dtype);
         ninfer::Engine ref_engine(std::move(ref_options));
         for (std::size_t i = 0; i < resumed.size(); ++i) {
