@@ -268,16 +268,11 @@ std::string usage_text(const char* argv0) {
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for --max-context\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
-           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,
-"
-           "                                sk4v4, sk4v2 or sk2v2;
-"
-           "                                fp16: Flash-Next, Gemma 4, Flint and Muse
-"
-           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,
-"
-           "                                Muse Glimmer and Mistral 5 Nano
-" +
+           "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
+           "                                sk4v4, sk4v2 or sk2v2;\n"
+           "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
+           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,\n"
+           "                                Muse Glimmer and Mistral 5 Nano\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"

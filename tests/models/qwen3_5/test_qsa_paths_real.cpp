@@ -454,9 +454,9 @@ int scenario_branches(const char* artifact, ninfer::ContextCacheMode mode,
         const std::vector<ninfer::TokenId> tail_tokens = synthetic_tokens(47, 900 + r);
         cont.insert(cont.end(), tail_tokens.begin(), tail_tokens.end());
         const ninfer::GenerationResult reused_cont = engine.generate(
-            engine.prepare_tokens(cont, true, false, false), greedy_readout(4, true, true));
+            engine.prepare_tokens(cont, true, false, false), greedy_readout(4, true));
         const ninfer::GenerationResult cold_cont = engine.generate(
-            engine.prepare_tokens(cont, true, false, false), greedy_readout(4, true, false));
+            engine.prepare_tokens(cont, true, false, false), greedy_readout(4, false));
         float rg = 0.0F;
         const float gap = logprob_gap(reused_cont.content_logprobs.at(0),
                                       cold_cont.content_logprobs.at(0), rg);

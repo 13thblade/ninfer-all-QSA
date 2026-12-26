@@ -12,10 +12,8 @@ namespace ninfer::models::qwen3_5::detail {
 
 namespace {
 
-// page_bytes-aligned allocation. Each chunk is a run of whole pages, so every page slice
-// (base + i*page_bytes) keeps the page alignment. S2 uses aligned host memory (pageable) so the
-// store is testable without a GPU; S4 swaps the allocator for pinned memory without touching the
-// bookkeeping below.
+// page_bytes-aligned pageable host allocation. Each chunk is a run of whole pages, so every page
+// slice (base + i*page_bytes) keeps the page alignment without requiring pinned pages.
 std::byte* allocate_pages(std::size_t bytes, std::size_t page_bytes) {
     return static_cast<std::byte*>(::operator new(bytes, std::align_val_t(page_bytes)));
 }
@@ -289,7 +287,7 @@ void QsaContinuationStore::read_payload(std::size_t index, std::span<const Image
 std::optional<std::size_t> QsaContinuationStore::restore_stored(const HeldPrefix& key) {
     auto index = stored_index(key);
     if (!index) { return std::nullopt; }
-    if (stored_[*index].pages.empty()) { return std::nullopt; } // no disk tier in S2
+    if (stored_[*index].pages.empty()) { return std::nullopt; } // no disk tier
     stored_[*index].last_used = ++use_clock_;
     return index;
 }

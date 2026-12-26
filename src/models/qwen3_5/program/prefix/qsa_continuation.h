@@ -1,15 +1,12 @@
 #pragma once
 
-// QSA session-internal KV continuation (aligned with upstream qwen4_exp's three-way resume).
-//
-// This header holds the small, dependency-free pieces shared by the recording, the image store
-// (S2+) and the admission (S4+):
-//   * HeldPrefix  - the exact token prefix a lane has already written into its KV, plus the media
-//                   identity that went with those tokens. One per lane; a pure record.
-//   * qsa_prefix_reuse - the upstream `prefix_reuse` semantics, copied rather than abstracted.
-//   * qsa_reuse_trace  - NINFER_DEBUG_REUSE-gated stderr logging used to observe live/anchored.
-//
-// Nothing here changes admission yet: S1 only records and logs.
+// QSA continuation records, byte helpers and host image store shared by the streamed tier's
+// admission and resume paths:
+//   * HeldPrefix - exact token prefix a lane wrote into its KV plus its media identity key.
+//   * LanePrefixRecord and qsa_prefix_reuse - per-lane held/anchor prefix matching.
+//   * QsaContinuationStore - budgeted LRU host page store of token-exact continuation images;
+//     payload bytes are opaque to the store and laid out by its caller (ProgramImpl).
+//   * qsa_reuse_trace - NINFER_DEBUG_REUSE-gated stderr trace of admission choices.
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "ninfer/kv_cache_storage.h"
@@ -31,7 +28,7 @@ namespace ninfer::models::qwen3_5::detail {
 // tokens written up to `position`; `vision_key` is the accumulated Vision key of the media items
 // that fall inside that prefix (zero for a text-only prompt). This mirrors upstream's
 // `slot.fed` / `slot.anchor` pair together with their `media` vector, condensed to a key because
-// this fork's PreparedPrompt carries media identity as a cumulative per-block Vision key.
+// PreparedPrompt carries media identity as a cumulative per-block Vision key.
 struct HeldPrefix {
     std::vector<TokenId> tokens;
     std::uint64_t vision_key = 0;
@@ -140,19 +137,14 @@ inline void qsa_reuse_trace(std::uint32_t lane, std::uint32_t live, std::uint32_
     std::fflush(stderr);
 }
 
-// ---- The image layout (S3) -------------------------------------------------------------------
-// This fork's image_regions(position), independent of StateImage (which S6 removes). The layout
-// is a fixed byte order; the store (S2) only keeps opaque pages of image_bytes(position) length.
-//   per full-attention layer, in layer order:
-//     [text KV]     `used` host pages per K/V plane (used = ceil(position / page_tokens))
-//     [QSA pooled]  indexer_head_dim * 4 * blocks  (blocks = position / compress_ratio)
-//     [QSA tail]    indexer_head_dim * (compress_ratio - 1) * 4
-//     [QSA axes]    3 * 3 * 4                       <- this fork adds the tail M-RoPE axes
-//   then the recurrent state (ssm, conv, tail, history) and, when enabled, the MTP block.
-// All numbers come from the config of the model that owns the store, so the geometry is explicit.
+// ---- Geometry model and byte helpers ---------------------------------------------------------
+// Host-side byte-count model used by unit tests to cross-check plane chunk sizes and storage
+// profiles without a GPU. QsaContinuationStore treats a payload as opaque bytes; the production
+// payload layout is assembled by ProgramImpl (a StateImage half, lane KV plane prefixes, then
+// optional MTP backend KV), so QsaImageGeometry is a test model rather than a store descriptor.
 
 struct QsaImageGeometry {
-    std::uint32_t page_tokens        = 128; // kPagedKVPageSize: positions per host KV page
+    std::uint32_t page_tokens        = 128; // positions per page in this geometry model
     std::uint32_t kv_heads           = 4;   // num_key_value_heads of the full-attention layers
     std::uint32_t full_layers        = 16;  // number of streamed full-attention layers
     // Bytes of all KV planes (K, V, K-scale, V-scale) for one head and one token. Never hardcode
@@ -170,12 +162,12 @@ struct QsaImageGeometry {
 // fp8, rk4v4/rk8v4, nvfp4, k8v4 and bf16p. `head_dim` is the D256 profile's head dimension.
 [[nodiscard]] std::uint32_t qsa_kv_bytes_per_head_token(ninfer::KvCacheStorage storage);
 
-// Exact image bytes at `position` (no page rounding - the store rounds). Upstream image_bytes is
-// the sum of image_regions' bytes; this is its geometry-only form so it can be checked host-side.
+// Total byte count predicted by the QsaImageGeometry model at `position` (before the store's
+// page rounding), so tests can cross-check chunk byte totals host-side.
 [[nodiscard]] std::uint64_t qsa_image_bytes(std::uint32_t position, const QsaImageGeometry& g);
 
-// One ordered region of an image: `bytes` consecutive bytes from `data`. S4 fills `data` from the
-// lane's authoritative host planes; save copies regions -> pages, load pages -> regions.
+// One ordered region of an image: `bytes` consecutive bytes from `data`. Save copies regions
+// into store pages; load copies store pages back out into regions.
 struct ImageRegion {
     const std::byte* data = nullptr; // save source / load destination (load casts away const)
     std::size_t bytes     = 0;
@@ -210,15 +202,15 @@ struct ImageChunk {
 void qsa_copy_plane_chunks(std::span<const ImageChunk> chunks, std::span<std::byte> image,
                            bool save);
 
-// ---- The image store (S2) --------------------------------------------------------------------
+// ---- The image store --------------------------------------------------------------------------
 // Upstream qwen4_exp_core.cpp:743-767, 1446-1527 translated to a host-only, GPU-free component.
 // An image is a token-exact prefix whose bytes live in a run of kHostPageBytes pinned pages. This
 // tier keeps the whole image (KV + QSA pooled/tail/axes + recurrent + MTP); the byte layout itself
-// is filled in by image_regions() (S3), so here a payload is opaque bytes of `image_bytes`.
+// is assembled by the caller, so the store treats each payload as opaque `image_bytes` bytes.
 
 struct StoredImage {
     HeldPrefix key;
-    std::vector<std::byte*> pages; // 8 MiB slices; empty while only on disk
+    std::vector<std::byte*> pages; // 8 MiB host slices
     std::uint64_t bytes     = 0;   // exact image bytes (<= pages.size() * page_bytes)
     std::uint64_t last_used = 0;
     // 0: an endpoint image -- the StateImage half followed by the lane's KV planes at the key's
@@ -283,7 +275,7 @@ public:
     void set_mtp_metadata(std::size_t index, std::uint32_t mtp_kv_valid,
                           std::uint32_t backend_committed_frontier, std::uint32_t backend_pages);
     // Upstream restore_stored (:1551) returns the image index; the caller copies the payload via
-    // load_image (S3). Restoring refreshes last_used.
+    // caller restores from the returned image's pages. Restoring refreshes last_used.
     [[nodiscard]] std::optional<std::size_t> restore_stored(const HeldPrefix& key);
 
     // Copies a lane's planes into the image's pages (save) and back out on load, in image byte

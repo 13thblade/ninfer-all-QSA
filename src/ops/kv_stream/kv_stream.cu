@@ -496,10 +496,6 @@ __global__ void __launch_bounds__(kResolveThreads)
             // drafts are withheld even though the pool looked roomy.
             const int code = draft_columns && s_primary <= placed ? 1 : 2;
             m.control[3]   = code;
-        m.control[11] = need;
-        m.control[12] = placed;
-        m.control[13] = s_primary;
-        m.control[14] = placed < s_primary ? placed : s_primary;
             if (m.round_flags != nullptr) {
                 atomicMax(m.round_flags + m.lane, code);
             }
@@ -513,6 +509,12 @@ __global__ void __launch_bounds__(kResolveThreads)
                 for (int q = 1; q < tokens; ++q) { counts[q] = 0; }
             }
         }
+        // Partition diagnostics (words 11..14; upstream kLimitWord stays word 10):
+        // 11=need, 12=placed, 13=s_primary (primary blocks), 14=min(placed, s_primary).
+        m.control[11] = need;
+        m.control[12] = placed;
+        m.control[13] = s_primary;
+        m.control[14] = placed < s_primary ? placed : s_primary;
         unsigned long long* c = counters(m);
         c[0] += 1ull;
         c[1] += static_cast<unsigned long long>(s_lookups);

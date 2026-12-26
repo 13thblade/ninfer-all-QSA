@@ -430,7 +430,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     switch (options.purpose) {
     case EnginePurpose::Generation:
         break;
-    case EnginePurpose::CausalScoring:
+    case EnginePurpose::CausalScoring: {
         if (!options.grafts.empty()) {
             throw std::invalid_argument("a CausalScoring Engine takes no prompt grafts");
         }
@@ -455,6 +455,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             options.context_cache.mode    = ContextCacheMode::Qsa;
         }
         break;
+    }
     default:
         throw std::invalid_argument("Engine purpose is invalid");
     }

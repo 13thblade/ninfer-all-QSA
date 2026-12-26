@@ -440,7 +440,7 @@ int main() {
         failures += check(!normalized.context_cache.enabled &&
                               normalized.context_cache.mode == ContextCacheMode::Legacy &&
                               normalized.context_cache.device_state_slots == 0U &&
-                              !normalized.context_cache.kv_resident_positions,
+                              !normalized.kv_resident_positions,
                           "QSA root-only did not normalize to disabled root-only mode");
         options.context_cache.host_cache_budget_bytes = 1ULL << 20;
         failures += check(rejected(options), "root-only QSA accepted a Legacy Host budget");

@@ -393,7 +393,8 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
             segments.push_back(slab(view.host_slabs[i]));
         }
         order_after(producers, transfer);
-        const bool do_qsa = static_cast<bool>(host_layout_.qsa_pooled) && qsa_lane != 0xFFFFFFFFU;
+        const bool do_qsa = static_cast<bool>(state_pool_->host_layout().qsa_pooled) &&
+                            qsa_lane != 0xFFFFFFFFU;
         const cudaStream_t qsa_copy_stream =
             do_qsa ? ((producers[0] != nullptr && producers[0] != transfer) ? producers[0] : transfer)
                    : nullptr;

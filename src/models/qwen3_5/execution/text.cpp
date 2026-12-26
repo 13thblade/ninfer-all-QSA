@@ -2133,7 +2133,7 @@ void TextContext::qsa_lookahead_prepare(const BlockParameters& target, int targe
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
     // The target layer's indexer reads the residual normalized by that layer's own input norm
     // (and its projection's Hadamard rotation), exactly as attn_mix prepares it for run_qsa.
-    const Tensor& input_signs = projection_signs(p.projection);
+    const HadamardSigns& input_signs = projection_signs(p.projection);
     const InputBasis basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
     // The selection planes are allocated before the scratch scope opens: they outlive this
     // call until the target layer consumes them three layers later, and every preparing layer
@@ -2272,16 +2272,16 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                 static_cast<std::size_t>(lane) * qsa_stream->layers +
                 static_cast<std::size_t>(full_attention_index)];
             // Pinned host KV is the authoritative copy for every layer in RAM streaming.
-            ops::kv_cache_append(k_span, v_span, call_positions, stream_layer->host, stream);
+            ops::kv_cache_append(k_span, v_span, call_positions, stream_layer.host, stream);
             const bool narrow_call =
                 phase != Phase::Prefill && W <= static_cast<std::int32_t>(qsa_stream->width);
             if (narrow_call) {
                 if (selected.data == nullptr || counts.data == nullptr) {
                     throw std::logic_error("QSA narrow streamed call has no selection planes");
                 }
-                ops::kv_stream_resolve(stream_layer->map, first, selected, counts,
-                                       stream_layer->host, stream_layer->pool, verifying, stream);
-                read = stream_layer->pool;
+                ops::kv_stream_resolve(stream_layer.map, first, selected, counts,
+                                       stream_layer.host, stream_layer.pool, verifying, stream);
+                read = stream_layer.pool;
                 qsa_stream->staged_lane  = -1;
                 qsa_stream->staged_layer = -1;
             } else {
@@ -2303,7 +2303,7 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                     throw std::logic_error("QSA streamed wide call has a negative first position");
                 }
                 if (first_host == 0) {
-                    ops::kv_stream_reset(stream_layer->map, stream);
+                    ops::kv_stream_reset(stream_layer.map, stream);
                     qsa_stream->staged_lane  = -1;
                     qsa_stream->staged_layer = -1;
                 }
@@ -2315,8 +2315,8 @@ void TextContext::run_qsa(const QsaIndexerParameters& qsa, const Tensor& hidden,
                         (static_cast<std::uint32_t>(first_host) + kPagedKVPageSize - 1U) /
                         static_cast<std::uint32_t>(kPagedKVPageSize);
                     const Tensor* host_planes[4] = {
-                        &stream_layer->host.k_pages, &stream_layer->host.v_pages,
-                        &stream_layer->host.k_scale_pages, &stream_layer->host.v_scale_pages};
+                        &stream_layer.host.k_pages, &stream_layer.host.v_pages,
+                        &stream_layer.host.k_scale_pages, &stream_layer.host.v_scale_pages};
                     const Tensor* staging_planes[4] = {
                         &qsa_stream->staging.k_pages, &qsa_stream->staging.v_pages,
                         &qsa_stream->staging.k_scale_pages, &qsa_stream->staging.v_scale_pages};

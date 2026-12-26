@@ -914,6 +914,28 @@ void validate_segments(std::size_t segment_count, std::size_t segment_bytes,
 
 } // namespace
 
+void StateImageDevicePool::copy_to_host_range(std::int32_t source, std::size_t begin,
+                                              std::size_t bytes, std::byte* destination,
+                                              RankStreams streams) const {
+    validate_slot(source, slot_count(), "StateImage ranged D2H source is out of range");
+    if (destination == nullptr || begin > host_layout_.image_bytes ||
+        bytes > host_layout_.image_bytes - begin) {
+        throw std::invalid_argument("StateImage ranged D2H copy is outside the image");
+    }
+    for_each_host_component(
+        source, [&](std::size_t rank, void* device, std::size_t offset, std::size_t count) {
+            const std::size_t first = std::max(offset, begin);
+            const std::size_t last  = std::min(offset + count, begin + bytes);
+            if (first >= last) { return; }
+            const HoldingDeviceBinding bind(rank_devices_[rank]);
+            queue_host_copy(streams[rank], [&] {
+                return cudaMemcpyAsync(destination + (first - begin),
+                                       static_cast<const std::byte*>(device) + (first - offset),
+                                       last - first, cudaMemcpyDeviceToHost, streams[rank]);
+            });
+        });
+}
+
 void StateImageDevicePool::copy_to_host_segments(std::int32_t source,
                                                  std::span<std::byte* const> segments,
                                                  std::size_t segment_bytes, RankStreams streams,

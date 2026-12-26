@@ -161,11 +161,10 @@ struct SequencePlanningInputs {
     bool fast_prefill_kernel                = false;
     bool invariant_attention                = false;
     // --qwen38-27b-qsa: the full-attention layers run the artifact's QSA block indexer
-    // (ops::qsa_indexer, ops::sparse_softmax_attention) instead of dense attention.
+    // (ops::qsa27b, ops::sparse_softmax_attention) instead of dense attention.
     bool qsa                               = false;
     // --qsa-prefill: prefill runs the sparse branch too; false (default) keeps prefill dense.
     bool qsa_prefill                       = false;
-    std::uint32_t qsa_lookahead_distance       = 0;
     std::uint32_t qsa_lookahead_distance       = 0;
     // --kv-resident: positions of each QSA full-attention layer's KV kept on the
     // device; a longer context streams the rest from pinned host memory. Zero
@@ -228,6 +227,7 @@ struct SequencePlanImpl {
     // instead of dense attention; its rank-0 pooled-key and tail state below.
     bool qsa                               = false;
     bool qsa_prefill                       = false;
+    std::uint32_t qsa_lookahead_distance       = 0;
     std::uint32_t kv_resident_positions     = 0;
     // Derived stream geometry: device pool slots (4 tokens each), the widest
     // call that may resolve from the pool, total 4-token blocks and 64-token

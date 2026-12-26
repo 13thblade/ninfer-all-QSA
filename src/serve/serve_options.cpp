@@ -456,16 +456,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
-           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,
-"
-           "                                sk4v4, sk4v2 or sk2v2;
-"
-           "                                fp16: Flash-Next, Gemma 4, Flint and Muse
-"
-           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,
-"
-           "                                Muse Glimmer and Mistral 5 Nano
-" +
+           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
+           "                                sk4v4, sk4v2 or sk2v2;\n"
+           "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
+           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,\n"
+           "                                Muse Glimmer and Mistral 5 Nano\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"
@@ -753,10 +748,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
            "                                requests, each up to SIZE (512K, 20M; at most\n"
            "                                256M); default 0 refuses every URL\n"
-           "  --media-live-mib N            all live prepared media payloads, and so one
-"
-           "                                request's (default 2048)
-"
+           "  --media-live-mib N            all live prepared media payloads, and so one\n"
+           "                                request's (default 2048)\n"
            "  --media-preprocess-threads N  media preprocessing workers (default 0: auto, at\n"
            "                                most 16)\n"
            "\n"

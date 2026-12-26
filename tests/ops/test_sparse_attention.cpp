@@ -28,6 +28,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -211,7 +212,7 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
 int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed,
         int kv_heads = kKvHeads, int group = kQHeads / kKvHeads, bool streamed = false,
         bool packed = false, int top = ops::kQsaTopBlocksDefault) {
-    require_test(top >= 1 && top <= ops::kQsaTopBlocksMax, "budget out of range");
+    if (!(top >= 1 && top <= ops::kQsaTopBlocksMax)) { throw std::runtime_error("budget out of range"); }
     const int q_heads = group * kv_heads;
     // Native half and bf16p also go through append, but neither rotates keys.
     const bool append_cache = storage != KvCacheStorage::BFloat16;

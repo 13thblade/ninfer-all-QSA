@@ -726,6 +726,9 @@ int run_limited(KvCacheStorage storage, std::uint32_t seed) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     std::cout << base << ": " << counters.copies << " copies, limit " << limit << " of "
               << layer.slots << '\n';
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return failures;
+}
 
 // A verification whose columns' union exceeds the pool must still leave column 0's shortlist
 // complete. The copy list is bounded by the pool, so this also pins the overflow path's
@@ -761,9 +764,9 @@ int run_overflow_fallback(KvCacheStorage storage, std::uint32_t seed) {
 
     const auto control = from_device<std::int32_t>(layer.map.control, 16);
     const auto table   = from_device<std::int32_t>(layer.map.table, std::size_t(layer.blocks));
-    check(control[10] > slots, "the columns' union exceeds the pool");
+    check(control[11] > slots, "the columns' union exceeds the pool");
     check(control[3] == 1, "a draft-only overflow is recoverable");
-    check(control[12] >= kTop && control[12] == control[13],
+    check(control[13] >= kTop && control[13] == control[14],
           "every block the fallback must keep was placed");
     const auto flags = from_device<std::int32_t>(round_flags.p, 1);
     check(flags[0] == 1, "the device round flag reports the recoverable overflow");
@@ -802,7 +805,7 @@ int run_overflow_fallback(KvCacheStorage storage, std::uint32_t seed) {
         committed_sequence.resolve(kColumns, stream, false);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto committed_control = from_device<std::int32_t>(committed.map.control, 16);
-        check(committed_control[10] > slots, "the committed union exceeds the pool");
+        check(committed_control[11] > slots, "the committed union exceeds the pool");
         check(committed_control[3] == 2, "a committed call refuses an overflowing pool");
         const auto committed_counts = committed_sequence.counts(kColumns, stream);
         bool kept = true;
@@ -842,8 +845,8 @@ int run_overflow_fallback(KvCacheStorage storage, std::uint32_t seed) {
     const auto restored = from_device<std::int32_t>(layer.map.table, std::size_t(layer.blocks));
     for (const auto block : anchor) { check(restored[block] >= 0, "restored block is resident"); }
 
-    std::cout << label << ": need=" << control[10] << " placed=" << control[11]
-              << " must_keep=" << control[12] << " kept=" << control[13] << '\n';
+    std::cout << label << ": need=" << control[11] << " placed=" << control[12]
+              << " must_keep=" << control[13] << " kept=" << control[14] << '\n';
     CUDA_CHECK(cudaStreamDestroy(stream));
     return failures;
 }
@@ -878,7 +881,7 @@ int main() {
         // A raised selection budget: every query holds 1024 selected blocks, so the pool must
         // hold width * 1025 slots and the resolve's stride follows the selection's own width.
         {"budget", 26000, ops::kv_stream_minimum_slots(1, 1024 + 1), 24000, 120, {1}, false, false,
-         false, 1024},
+         false, false, 1024},
     };
     int failures = 0;
     std::uint32_t seed = 7300;
