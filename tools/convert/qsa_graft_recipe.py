@@ -1,36 +1,21 @@
 """Converter recipe: graft the QSA-27B block indexer while converting a GGUF.
 
-This is the route-B form of the QSA transplant: the 866 base tensors are read from
-the target GGUF and the 80 F32 ``blk.N.indexer.*`` tensors from a QSA donor GGUF in
-the same conversion pass, so no grafted 18-22 GB GGUF is ever written.
+Route B of QSA conversion: the 866 dense base tensors are read from the target GGUF and
+the QSA indexer tensors come from a QSA donor GGUF (`--source indexer=FILE.gguf`) or an
+indexer asset safetensors, in the same conversion pass, so no intermediate grafted GGUF
+is written::
 
-    python -m tools.convert ^
-      --model "E:\\LLMs\\ninfer-base\\Qwen3.8-27B" ^
-      --recipe qsa_graft_recipe.py:graft_qsa_indexer ^
-      --components text,vision,mtp,dflash2 ^
-      --source gguf="E:\\LLMs\\Qwen3.8-27B-UD-Q6_K.gguf" ^
-      --source indexer="E:\\LLMs\\Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf" ^
-      --source vision="E:\\LLMs\\mmproj-BF16.gguf" ^
-      --source dflash2="E:\\LLMs\\ninfer-dflash2\\official" ^
-      --out "E:\\LLMs\\Qwen3.8-27B-QSA-UD-Q6_K.ninfer" ^
-      --device cpu
+    python -m tools.convert \
+      --model Qwen3.8-27B-base \
+      --recipe tools/convert/qsa_graft_recipe.py:graft_qsa_indexer \
+      --components text,vision,mtp \
+      --source gguf=Qwen3.8-27B-base.gguf \
+      --source indexer=Qwen3.8-27B-QSA.gguf \
+      --out Qwen3.8-27B-QSA.ninfer
 
-The recipe also accepts an already-QSA GGUF: when the target already carries its
-indexer tensors the graft step is skipped and the file goes through the fork's
-official ``qwen3_8_27b_qsa_gguf`` recipe unchanged.  The donor is then unused, so
-``--source indexer=...`` may be omitted.
-
-Why a byte-identical transplant is the official method
-------------------------------------------------------
-The published Qwen3.8-27B-QSA Unsloth variants are not retrained: they copy all
-866 tensors of the stock Unsloth GGUF byte-for-byte and append the same 80 FP32
-indexer tensors ("added without retraining or requantization" -- kuraneko1/
-Qwen3.8-27B-QSA-llama.cpp).  ``tools/convert/convert_qsa27b.py`` drives this recipe.
-
-The donor's three indexer norms are stored zero-centred as ``1 + w``; ``qsa_gguf.sources``
-un-folds that offset on read, which is exactly the contract of the official recipe.
+When the target GGUF already carries its indexer tensors the graft step is skipped and
+it goes through the `qwen3_8_27b_qsa_gguf` recipe directly (no donor needed).
 """
-
 from __future__ import annotations
 
 import os
@@ -177,31 +162,8 @@ def graft_qsa_indexer(model, recipe, sources) -> None:
 
 
 def attach_indexer(model, recipe, indexer_sources) -> None:
-    """Attach the learned indexer to an already configured dense 27B recipe."""
-    indexer_dtype = qsa_gguf.indexer_direct_format(model.config)
-    # A donor without a per-token key norm (Prefrontal-AI's long-16k-1M-heavy run) supplies
-    # four tensors per layer; registration and the parameter list follow whatever the source
-    # has, and the artifact's missing binding is what selects the Op's pool-then-norm path.
-    pre_norm = any(name.endswith("/key_pre_norm") for name in indexer_sources)
-    qsa_gguf.register_parameters(model, dtype=indexer_dtype, pre_norm=pre_norm)
-    model.config.update(qsa_gguf.artifact_config())
-    roles = qsa_gguf.ROLES if pre_norm else qsa_gguf.ROLES_NO_PRE_NORM
-    for layer in qsa_gguf.qsa_layers():
-        for role in roles:
-            recipe.add_parameter(qsa_gguf.parameter_name(layer, role))
-
-    # The indexer parameters are filled from the asset or the donor. Both
-    # un-fold the stored 1 + w norms, so the bytes match the official path.
-    formats: dict[str, str] = {}
-    for name, source in indexer_sources.items():
-        parameter = model.parameters[name]
-        recipe.assign(
-            name, format=parameter.direct_format, method=cast_direct, source=source
-        )
-        formats[name] = parameter.direct_format
-    for layer in qsa_gguf.qsa_layers():
-        prefix = f"text/layers/{layer}/attention/indexer/"
-        _group_same_format(recipe, [prefix + "query", prefix + "key"], formats)
+    """Attach the indexer sources to an already configured dense 27B recipe."""
+    qsa_gguf.assign_sources(model, recipe, indexer_sources)
 
 
 configure = graft_qsa_indexer

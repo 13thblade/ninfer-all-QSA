@@ -54,6 +54,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE, GGUF_P5_1, GGUF_T3_2
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
+from . import qsa_gguf
 from .rotated_gguf import (TERNARY_TYPES, Rotation, is_rotated, read_rotation, ternary_rows)
 from .sources.gguf import (TYPE_BF16, TYPE_F8_E4M3, TYPE_F16, TYPE_F32, TYPE_PTQ1_0, TYPE_TQ1_G, GGUFFile,
                            decode_ptq1_0, lane_trits)
@@ -292,10 +293,12 @@ def check_vocabulary(model, gguf: GGUFFile, vocabulary: int) -> None:
 
 
 def expected_tensors(
-    mtp: bool, vocabulary: int = VOCABULARY, size: Geometry = QWEN3_8_27B, head: bool = True
+    mtp: bool, vocabulary: int = VOCABULARY, size: Geometry = QWEN3_8_27B, head: bool = True,
+    qsa: bool = False,
 ) -> dict[str, tuple[tuple[int, ...], str | tuple[str, ...]]]:
     """Row-major shape and kinds of every tensor: "blocks" (any stored ggml block type, BF16, F16
-    or F32) and the ggml type names it may have. `head`: the file has an output head of its own."""
+    or F32) and the ggml type names it may have. `head`: the file has an output head of its own. `qsa`: also include the Qwen3.8-27B QSA
+    indexer's F32 tensors (``qsa_gguf.expected_tensors``)."""
 
     h, heads = size.hidden, size.gdn_value_heads
     out = {
@@ -330,6 +333,8 @@ def expected_tensors(
             p + "nextn.hnorm.weight": ((h,), "F32"),
             p + "nextn.shared_head_norm.weight": ((h,), "F32"),
         }
+    if qsa:
+        out |= qsa_gguf.expected_tensors()
     return out
 
 
@@ -348,8 +353,9 @@ def has_head(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> bool:
     return False
 
 
-def validate(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> None:
-    """Refuse any GGUF that is not a dense Qwen3.5 text tower of `size` in stored block types."""
+def validate(gguf: GGUFFile, size: Geometry = QWEN3_8_27B, qsa: bool = False) -> None:
+    """Refuse any GGUF that is not a dense Qwen3.5 text tower of `size` in stored block types.
+    With `qsa`, also require the QSA-27B indexer header and its F32 tensors."""
 
     if size == QWEN3_8_27B and gguf.kv.get("prism.hadamard.inverse_weight_names"):
         raise ValueError(
@@ -362,18 +368,22 @@ def validate(gguf: GGUFFile, size: Geometry = QWEN3_8_27B) -> None:
                 f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, but the --model config gives "
                 f"{expected!r}"
             )
+    if qsa:
+        qsa_gguf.check_header(gguf)
     mtp = has_mtp(gguf, size)
     blocks = gguf.kv.get("qwen35.block_count")
     # An exporter may count the MTP block without storing it.
     counted = mtp or gguf.kv.get("qwen35.nextn_predict_layers") == 1
     if blocks != size.layers + mtp and not (counted and blocks == size.layers + 1):
         raise ValueError(f"{gguf.path}: {blocks} blocks, expected {size.layers} (+1 for MTP)")
-    expected = expected_tensors(mtp, stored_vocabulary(gguf), size, has_head(gguf, size))
+    expected = expected_tensors(mtp, stored_vocabulary(gguf), size, has_head(gguf, size), qsa=qsa)
     if set(gguf.tensors) != set(expected):
         missing = sorted(set(expected) - set(gguf.tensors))[:5]
         extra = sorted(set(gguf.tensors) - set(expected))[:5]
+        hint = (" (a QSA-27B GGUF converts with the qwen3_8_27b_qsa_gguf recipe)"
+                if any(".indexer." in name for name in extra) else "")
         raise ValueError(
-            f"{gguf.path}: tensor set mismatch (missing {missing}, extra {extra})"
+            f"{gguf.path}: tensor set mismatch (missing {missing}, extra {extra}){hint}"
         )
     for name, (shape, kind) in expected.items():
         info = gguf.tensors[name]
@@ -1427,7 +1437,7 @@ def _group_same_format(recipe, names: list[str], formats: dict[str, str]) -> Non
         recipe.group(names)
 
 
-def qwen3_8_27b_gguf(model, recipe, sources):
+def _qwen3_8_27b_gguf_impl(model, recipe, sources, *, qsa: bool = False):
     """A dense Qwen3.5, 3.6 or 3.8 GGUF of any size (Qwen3.8-27B's among them) in its own block
     formats from `--source gguf=MODEL.gguf`."""
 
@@ -1435,7 +1445,7 @@ def qwen3_8_27b_gguf(model, recipe, sources):
     gguf = sources["gguf"]
     if not isinstance(gguf, GGUFFile):
         raise ValueError("--source gguf must name the model's .gguf file")
-    validate(gguf, size)
+    validate(gguf, size, qsa=qsa)
     rotation = text_rotation(gguf, size)
     vocabulary = stored_vocabulary(gguf)
     check_vocabulary(model, gguf, vocabulary)
@@ -1482,22 +1492,54 @@ def qwen3_8_27b_gguf(model, recipe, sources):
                 recipe, [a + "query", a + "key", a + "gate", a + "value"], formats
             )
         _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
-    if rotation is None:
-        return
-    signs = {width: sign_auxiliary(values, rotation.block)
-             for width, values in rotation.signs.items()}
-    head = rotation.tied or "output.weight" in rotation.names
-    if rotation.table and not head:
-        raise ValueError(f"{gguf.path}: a rotated token table needs a rotated output head")
-    for name in [*encoded, *(() if "text/output_head" in encoded else ("text/output_head",))]:
-        if name.startswith("text/layers/") or (name == "text/output_head" and head):
-            parameter = model.parameters[name]
-            for input_name in parameter.inputs:
-                recipe.use(name, input_name,
-                           auxiliaries={"hadamard_signs": signs[parameter.shape[1]]})
+    if rotation is not None:
+        signs = {width: sign_auxiliary(values, rotation.block)
+                 for width, values in rotation.signs.items()}
+        head = rotation.tied or "output.weight" in rotation.names
+        if rotation.table and not head:
+            raise ValueError(f"{gguf.path}: a rotated token table needs a rotated output head")
+        for name in [*encoded, *(() if "text/output_head" in encoded else ("text/output_head",))]:
+            if name.startswith("text/layers/") or (name == "text/output_head" and head):
+                parameter = model.parameters[name]
+                for input_name in parameter.inputs:
+                    recipe.use(name, input_name,
+                               auxiliaries={"hadamard_signs": signs[parameter.shape[1]]})
+
+    if qsa:
+        indexer_dtype = qsa_gguf.indexer_direct_format(model.config)
+        qsa_gguf.assign_sources(
+            model, recipe, qsa_gguf.sources(gguf, dtype=indexer_dtype)
+        )
 
 
-RECIPES = {"qwen3_8_27b_gguf": qwen3_8_27b_gguf}
+def qwen3_8_27b_gguf(model, recipe, sources):
+    """A dense Qwen3.5, 3.6 or 3.8 GGUF of any size (Qwen3.8-27B's among them) in its own block
+    formats from `--source gguf=MODEL.gguf`."""
+
+    _qwen3_8_27b_gguf_impl(model, recipe, sources, qsa=False)
+
+
+def qwen3_8_27b_qsa_gguf(model, recipe, sources):
+    """A Qwen3.8-27B-QSA GGUF: the dense 27B block recipe plus its 80 F32 indexer tensors.
+
+    Reads the indexer tensors with `qsa_gguf.sources` (un-folding the stored `1 + w` norms)
+    and attaches them through `qsa_gguf.assign_sources`.
+    """
+
+    config = model.config
+    gguf = sources["gguf"]
+    if not isinstance(gguf, GGUFFile):
+        raise ValueError("--source gguf must name the model's .gguf file")
+    size = Geometry.of(config)
+    if "num_experts" in config or size.hidden != HIDDEN or size.layers != LAYERS:
+        raise ValueError("the QSA GGUF block recipe requires the Qwen3.8-27B Dense geometry")
+    _qwen3_8_27b_gguf_impl(model, recipe, sources, qsa=True)
+
+
+RECIPES = {
+    "qwen3_8_27b_gguf": qwen3_8_27b_gguf,
+    "qwen3_8_27b_qsa_gguf": qwen3_8_27b_qsa_gguf,
+}
 
 __all__ = [
     "Geometry",
@@ -1514,6 +1556,7 @@ __all__ = [
     "has_mtp",
     "head_source",
     "qwen3_8_27b_gguf",
+    "qwen3_8_27b_qsa_gguf",
     "q2_native_source",
     "padded_rows",
     "stored_vocabulary",

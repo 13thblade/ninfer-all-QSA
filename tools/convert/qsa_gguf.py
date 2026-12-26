@@ -2,28 +2,20 @@
 
 The 27B QSA adaptation keeps the dense Qwen3.5/3.8-27B text tower (64 layers, 16
 full-attention + 48 Gated DeltaNet) and adds a 4-head, 128-dim block indexer to each of
-the 16 full-attention layers.  The published GGUFs therefore carry 80 extra F32
+the 16 full-attention layers. Published QSA-27B GGUFs therefore carry 80 extra F32
 tensors on top of the 866 tensors of the stock model (``blk.N.indexer.*``), which the
-stock ``qwen3_8_27b_gguf`` recipe rejects as unknown names.  See the fork's
-root ``MODIFICATION.md`` and the model card at
-huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF. The one-shot converter entry
-point is ``tools/convert/convert_qsa27b.py``.
+stock ``qwen3_8_27b_gguf`` recipe rejects as unknown names.
 
-Indexer mathematics (identical to ninfer's existing QSA path, see
-``include/ninfer/ops/qsa_indexer.h``)::
+Indexer mathematics (the QSA-27B Op contract in ``include/ninfer/ops/qsa_indexer27b.h``)::
 
     K_b = rope(groupnorm(mean_{i<4} k[4b+i], key_norm), 4b)
-    score_b = sum_{h<4} relu(q_h . K_b)       -> the best 2048/4 = 512 blocks
+    score_b = sum_{h<4} relu(q_h . K_b)
 
-The fork's converter (``conversion/qwen.py``) folds every zero-centred norm as
-``1 + w`` and forces all indexer tensors to F32.  This module undoes that offset and
-registers the five logical parameters per QSA layer that the engine binds.
-
-The GGUF metadata keys come from the fork's ``gguf-py/gguf/constants.py``:
-``qwen35.attention.indexer.{head_count,key_length,top_k}`` plus
-``qwen35.attention.compress_ratios`` (4 on full-attention layers, 0 elsewhere).
+The source GGUFs store every zero-centred indexer norm as ``1 + w`` and every indexer
+tensor as F32; ``sources`` removes that offset on read. ``register_parameters`` adds
+the five logical parameters per QSA layer that the engine binds (four when a donor has
+no per-token key norm), and ``assign_sources`` registers and assigns them on a recipe.
 """
-
 from __future__ import annotations
 
 import json
@@ -95,7 +87,7 @@ _SHAPES = {
     "key_pre_norm": (INDEXER_DIM,),
 }
 
-# All three norms are stored as ``1 + w`` by the fork's converter.
+# All three norms are stored as ``1 + w`` by the QSA-27B GGUF exporter.
 _NORM_ROLES = frozenset({"query_norm", "key_norm", "key_pre_norm"})
 
 
@@ -253,8 +245,7 @@ def _asset_roles(handle) -> tuple[str, ...]:
 def _asset_norm_form(handle) -> str:
     """How the asset stores norm weights: the fork's ``1 + w``, or the donor's own ``w``.
 
-    ``one-plus`` is the default so assets written before the field existed keep their
-    established read path (subtract one). ``zero-centred`` skips it, which is what a donor
+    ``one-plus`` is the default for assets without the field (subtract one on read). ``zero-centred`` skips it, which is what a donor
     whose norms are already the additive gamma needs: no round trip through ``w + 1``.
     """
 
@@ -353,6 +344,37 @@ def artifact_config() -> dict:
     }
 
 
+def assign_sources(model: Model, recipe, indexer_sources: dict[str, LogicalSource]) -> None:
+    """Register and assign the QSA indexer parameters on `recipe` from `indexer_sources`.
+
+    The role set follows the keys in `indexer_sources` (five roles with `key_pre_norm`, or
+    four without it); a missing `key_pre_norm` binding selects the Op's pool-then-norm path.
+    """
+    from .methods import cast_direct
+
+    indexer_dtype = indexer_direct_format(model.config)
+    pre_norm = any(name.endswith("/key_pre_norm") for name in indexer_sources)
+    register_parameters(model, dtype=indexer_dtype, pre_norm=pre_norm)
+    model.config.update(artifact_config())
+    roles = ROLES if pre_norm else ROLES_NO_PRE_NORM
+    for layer in qsa_layers():
+        for role in roles:
+            recipe.add_parameter(parameter_name(layer, role))
+
+    formats: dict[str, str] = {}
+    for name, source in indexer_sources.items():
+        parameter = model.parameters[name]
+        recipe.assign(
+            name, format=parameter.direct_format, method=cast_direct, source=source
+        )
+        formats[name] = parameter.direct_format
+    for layer in qsa_layers():
+        prefix = f"text/layers/{layer}/attention/indexer/"
+        names = [prefix + "query", prefix + "key"]
+        if len({formats[n] for n in names}) == 1:
+            recipe.group(names)
+
+
 __all__ = [
     "COMPRESS_RATIO",
     "COMPRESS_RATIOS_KEY",
@@ -364,6 +386,7 @@ __all__ = [
     "ROLES",
     "ROLES_NO_PRE_NORM",
     "artifact_config",
+    "assign_sources",
     "check_header",
     "expected_tensors",
     "gguf_tensor",

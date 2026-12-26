@@ -1,43 +1,26 @@
-"""One-shot converter: any Qwen3.8-27B GGUF -> a single .ninfer artifact.
+"""One-shot converter: a Qwen3.8-27B GGUF to a .ninfer artifact carrying the QSA indexer.
 
-Handles both inputs, deciding from the file itself:
+Decides from the GGUF itself:
 
-1. **already grafted** -- the GGUF carries its 80 F32 ``blk.N.indexer.*`` tensors.
-   The graft step is skipped and the converted file goes through the fork's
-   official ``qwen3_8_27b_qsa_gguf`` recipe, exactly as before.
-2. **stock GGUF** -- the GGUF has the 866 dense tensors only.  The indexer
-   tensors are transplanted from a QSA donor or from one of the committed
-   indexer assets *during* conversion (``tools/convert/qsa_graft_recipe.py``), so
-   no intermediate grafted GGUF is written.  The default asset is the long-16k
-   pooled-key indexer (four roles); the kuraneko1 v2 five-role asset is read only
-   with ``--indexer-asset legacy``, and a missing default asks for the raw .pt
-   donor instead of substituting other weights.  This is the published method: the
-   QSA Unsloth releases copy the 866 stock tensors byte-for-byte and append their
-   FP32 indexer tensors without retraining or requantization.
-
-Example (route B -- stock GGUF + donor, direct to .ninfer)::
-
-    python tools/convert/convert_qsa27b.py ^
-      --base-model E:\\LLMs\\ninfer-base\\Qwen3.8-27B ^
-      --gguf E:\\LLMs\\Qwen3.8-27B-UD-Q6_K.gguf ^
-      --donor E:\\LLMs\\Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf ^
-      --vision E:\\LLMs\\mmproj-BF16.gguf ^
-      --dflash2 E:\\LLMs\\ninfer-dflash2\\official ^
-      --out E:\\LLMs\\Qwen3.8-27B-QSA-UD-Q6_K.ninfer ^
-      --proposal
+1. Already QSA-grafted (carries the 80 F32 ``blk.N.indexer.*`` tensors): converts it
+   directly with the ``qwen3_8_27b_qsa_gguf`` recipe.
+2. Stock GGUF (866 dense tensors): transplants the indexer tensors from a donor GGUF
+   (``--donor`` or ``QSA_INDEXER_GGUF``) or from an indexer asset safetensors during
+   conversion through ``qsa_graft_recipe.py``.
 
 Example (already-QSA GGUF, no donor)::
 
-    python tools/convert/convert_qsa27b.py ^
-      --base-model E:\\LLMs\\ninfer-base\\Qwen3.8-27B ^
-      --gguf E:\\LLMs\\Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf ^
-      --out E:\\LLMs\\Qwen3.8-27B-QSA.ninfer
+    python tools/convert/convert_qsa27b.py \
+      --base-model Qwen3.8-27B-base \
+      --gguf Qwen3.8-27B-QSA.gguf \
+      --components text,vision,mtp \
+      --vision mmproj-BF16.gguf \
+      --out Qwen3.8-27B-QSA.ninfer
 
-Model card: https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF
-
-The indexed proposal head (``--lm-head-draft``) is packed by default. Pass
-``--no-proposal`` to omit it.
+The indexed proposal head (``--lm-head-draft``) is packed by default; pass
+``--no-proposal`` to omit it. Source layout: https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF
 """
+
 from __future__ import annotations
 
 import argparse
@@ -84,7 +67,7 @@ def preflight(gguf_path: Path, donor_path: Path | None, *, check: bool) -> tuple
         raise SystemExit(
             f"error: {error.name!r} is not importable by {sys.executable}\n"
             "       run this script with the conversion environment, e.g.\n"
-            r"       C:\Users\bili8\.workbuddy\binaries\python\envs\ninfer\Scripts\python.exe"
+            "       (activate the conversion environment from docs/weight-conversion.md)"
         ) from error
 
     with GGUFFile(gguf_path) as source:

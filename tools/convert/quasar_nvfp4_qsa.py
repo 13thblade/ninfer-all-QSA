@@ -7,7 +7,6 @@ The indexer defaults to the long-16k-1M-heavy asset under tools/convert/assets.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from tools.convert import qsa_gguf, quasar_nvfp4
@@ -21,7 +20,6 @@ def main() -> None:
         help="QSA indexer safetensors (default: long-16k-1M-heavy asset under tools/convert/assets)",
     )
     args = parser.parse_args()
-    os.environ["NINFER_GDN_CONTROLS_BF16"] = "off"
     asset = args.indexer_asset or Path(__file__).with_name("assets") / qsa_gguf.INDEXER_ASSET_NAME
     if not asset.is_file():
         parser.error(
