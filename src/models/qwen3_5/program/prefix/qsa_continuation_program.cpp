@@ -619,6 +619,9 @@ runtime::ContextTransactionReserveStatus ProgramImpl::qsa_reserve_materializatio
         RequestControl& request = requests[lane];
         request.grammar         = plan.grammar;
         request.logprobs        = plan.logprobs;
+        request.prompt_logprobs = plan.prompt_logprobs;
+        request.prompt_records.clear();
+        request.prompt_scored = 0;
         request.readout_tokens  = plan.readout_tokens;
         request.branches        = plan.branches;
         install_sampling(sequence, request, plan.sampling);
