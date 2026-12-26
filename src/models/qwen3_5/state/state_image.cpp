@@ -66,6 +66,14 @@ bool same_edge_spec(const std::optional<SealedEdgeStateSpec>& left,
                      left->head_dim == right->head_dim);
 }
 
+bool same_qsa_spec(const std::optional<QsaStateSpec>& left,
+                   const std::optional<QsaStateSpec>& right) noexcept {
+    if (left.has_value() != right.has_value()) { return false; }
+    if (!left) { return true; }
+    return left->layers == right->layers && left->head_dim == right->head_dim &&
+           left->blocks == right->blocks && left->tail == right->tail;
+}
+
 bool same_region(const LayoutRegion& left, const LayoutRegion& right) noexcept {
     return left.offset == right.offset && left.bytes == right.bytes &&
            left.alignment == right.alignment;
@@ -82,6 +90,7 @@ bool same_host_layout(const StateImageHostLayout& left,
            left.spec.hidden == right.spec.hidden &&
            same_dflash_spec(left.spec.dflash_local, right.spec.dflash_local) &&
            same_edge_spec(left.spec.sealed_edges, right.spec.sealed_edges) &&
+           same_qsa_spec(left.spec.qsa, right.spec.qsa) &&
            same_region(left.linear_conv, right.linear_conv) &&
            left.linear_conv_layer_bytes == right.linear_conv_layer_bytes &&
            same_region(left.linear_recurrent, right.linear_recurrent) &&
@@ -92,6 +101,12 @@ bool same_host_layout(const StateImageHostLayout& left,
            left.dflash_local_layer_bytes == right.dflash_local_layer_bytes &&
            same_optional_region(left.sealed_edges, right.sealed_edges) &&
            left.sealed_edge_role_bytes == right.sealed_edge_role_bytes &&
+           same_optional_region(left.qsa_pooled, right.qsa_pooled) &&
+           left.qsa_pooled_layer_bytes == right.qsa_pooled_layer_bytes &&
+           same_optional_region(left.qsa_tail, right.qsa_tail) &&
+           left.qsa_tail_layer_bytes == right.qsa_tail_layer_bytes &&
+           same_optional_region(left.qsa_tail_axes, right.qsa_tail_axes) &&
+           left.qsa_tail_axes_layer_bytes == right.qsa_tail_axes_layer_bytes &&
            left.image_bytes == right.image_bytes;
 }
 
@@ -112,6 +127,11 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
     if (spec.sealed_edges && (spec.sealed_edges->layers == 0 || spec.sealed_edges->kv_heads <= 0 ||
                               spec.sealed_edges->head_dim <= 0)) {
         throw std::invalid_argument("StateImage host edge store geometry is invalid");
+    }
+
+    if (spec.qsa && (spec.qsa->layers == 0 || spec.qsa->head_dim <= 0 || spec.qsa->blocks == 0 ||
+                     spec.qsa->tail == 0)) {
+        throw std::invalid_argument("StateImage host QSA geometry is invalid");
     }
 
     LayoutBuilder builder;
@@ -156,6 +176,28 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
             builder.add(checked_mul(host.sealed_edge_role_bytes, 2ULL * spec.sealed_edges->layers,
                                     "StateImage host edge store bytes overflow"),
                         kStateImageAlignment, "StateImage host edge store");
+    }
+    if (spec.qsa) {
+        const Tensor pooled_slot(nullptr, DType::FP32,
+                                 {spec.qsa->head_dim, static_cast<std::int32_t>(spec.qsa->blocks)});
+        const Tensor tail_slot(nullptr, DType::FP32,
+                               {spec.qsa->head_dim, static_cast<std::int32_t>(spec.qsa->tail)});
+        const Tensor axes_slot(nullptr, DType::I32, {3, 3});
+        host.qsa_pooled_layer_bytes = pooled_slot.bytes();
+        host.qsa_pooled = builder.add(
+            checked_mul(host.qsa_pooled_layer_bytes, spec.qsa->layers,
+                        "StateImage host QSA pooled bytes overflow"),
+            kStateImageAlignment, "StateImage host QSA pooled keys");
+        host.qsa_tail_layer_bytes = tail_slot.bytes();
+        host.qsa_tail = builder.add(
+            checked_mul(host.qsa_tail_layer_bytes, spec.qsa->layers,
+                        "StateImage host QSA tail bytes overflow"),
+            kStateImageAlignment, "StateImage host QSA tail keys");
+        host.qsa_tail_axes_layer_bytes = axes_slot.bytes();
+        host.qsa_tail_axes = builder.add(
+            checked_mul(host.qsa_tail_axes_layer_bytes, spec.qsa->layers,
+                        "StateImage host QSA tail axes bytes overflow"),
+            kStateImageAlignment, "StateImage host QSA tail axes");
     }
     host.image_bytes = builder.finish(kStateImageAlignment, "StateImage host image");
     return host;
@@ -317,8 +359,23 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
                                       "StateImage transfer payload overflow");
     payload             = checked_add(payload, static_cast<std::size_t>(in_place.payload_bytes),
                                       "StateImage transfer payload overflow");
+    if (layout.qsa_pooled) {
+        if (!layout.qsa_tail || !layout.qsa_tail_axes || !layout.spec.qsa) {
+            throw std::invalid_argument("StateImage QSA transfer layout is incomplete");
+        }
+        for (const std::size_t layer_bytes :
+             {layout.qsa_pooled_layer_bytes, layout.qsa_tail_layer_bytes,
+              layout.qsa_tail_axes_layer_bytes}) {
+            payload = checked_add(
+                payload,
+                checked_mul(layer_bytes, layout.spec.qsa->layers,
+                            "StateImage transfer payload overflow"),
+                "StateImage transfer payload overflow");
+        }
+    }
     const std::uint64_t operations =
-        2ULL * layout.spec.linear.layers + 1ULL + in_place.copy_operations;
+        2ULL * layout.spec.linear.layers + 1ULL + in_place.copy_operations +
+        (layout.spec.qsa ? 3ULL * layout.spec.qsa->layers : 0ULL);
     if (operations > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("StateImage transfer operation count exceeds uint32");
     }
@@ -459,8 +516,54 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
     }
     // The edge shards were checked against this spec when they were planned.
     device_spec.sealed_edges = host_layout_.spec.sealed_edges;
+    if (layout.qsa.has_value() != host_layout_.spec.qsa.has_value()) {
+        throw std::invalid_argument("StateImage QSA device/host layout presence mismatch");
+    }
+    if (layout.qsa) {
+        const QsaStateDeviceLayout& qsa = *layout.qsa;
+        const std::uint32_t lanes       = qsa.lanes;
+        const std::uint32_t layers =
+            lanes == 0 ? 0U : static_cast<std::uint32_t>(qsa.planes.size()) / lanes;
+        if (lanes == 0 || layers == 0 || qsa.planes.size() != qsa.tail_axes.size() ||
+            qsa.planes.size() != static_cast<std::size_t>(lanes) * layers || qsa.blocks == 0 ||
+            qsa.tail == 0) {
+            throw std::invalid_argument("StateImage QSA device layout is incomplete");
+        }
+        for (std::size_t index = 0; index < qsa.planes.size(); ++index) {
+            const TensorRegion& plane = qsa.planes[index];
+            if (plane.dtype != DType::FP32 || plane.shape[0] <= 0 ||
+                plane.shape[1] != static_cast<std::int32_t>(qsa.blocks) +
+                                      2 * static_cast<std::int32_t>(qsa.tail) ||
+                qsa.tail_axes[index].dtype != DType::I32 || qsa.tail_axes[index].shape[0] != 3 ||
+                qsa.tail_axes[index].shape[1] != 3) {
+                throw std::invalid_argument("StateImage QSA device layout has an invalid plane");
+            }
+            if (plane.shape[0] != qsa.planes[0].shape[0]) {
+                throw std::invalid_argument("StateImage QSA device planes differ across layers");
+            }
+        }
+        device_spec.qsa = QsaStateSpec{
+            .layers   = layers,
+            .head_dim = qsa.planes.front().shape[0],
+            .blocks   = qsa.blocks,
+            .tail     = qsa.tail,
+        };
+    }
     if (!same_host_layout(host_layout_, plan_host_state_image(device_spec))) {
         throw std::invalid_argument("StateImage host layout does not match its device components");
+    }
+    if (layout.qsa) {
+        qsa_pooled_.reserve(layout.qsa->planes.size());
+        qsa_tail_.reserve(layout.qsa->planes.size());
+        qsa_tail_axes_.reserve(layout.qsa->planes.size());
+        for (std::size_t index = 0; index < layout.qsa->planes.size(); ++index) {
+            const Tensor region = layout.qsa->planes[index].bind(backings.front());
+            qsa_pooled_.push_back(region.slice(1, 0, static_cast<std::int32_t>(layout.qsa->blocks)));
+            qsa_tail_.push_back(region.slice(
+                1, static_cast<std::int32_t>(layout.qsa->blocks),
+                static_cast<std::int32_t>(layout.qsa->tail)));
+            qsa_tail_axes_.push_back(layout.qsa->tail_axes[index].bind(backings.front()));
+        }
     }
     if (layout.dflash_local) {
         if (layout.dflash_local->lane_capacity != linear_.front()->slot_count()) {
@@ -706,8 +809,33 @@ void StateImageDevicePool::for_each_host_component(std::int32_t slot, StateImage
     }
 }
 
+// Visits the shared QSA planes of `qsa_lane` (pooled, live tail, tail axes per layer).
+template <class Visit>
+void StateImageDevicePool::for_each_qsa_component(std::uint32_t qsa_lane, Visit&& visit) const {
+    if (!host_layout_.spec.qsa) { return; }
+    const std::uint32_t layers = host_layout_.spec.qsa->layers;
+    if (layers == 0 || qsa_pooled_.size() % layers != 0 ||
+        qsa_lane >= qsa_pooled_.size() / layers) {
+        throw std::invalid_argument("StateImage QSA lane is outside its device layout");
+    }
+    const std::size_t lane_base = static_cast<std::size_t>(qsa_lane) * layers;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const std::size_t index = lane_base + layer;
+        visit(std::size_t{0}, qsa_pooled_[index].data,
+              host_layout_.qsa_pooled->offset + layer * host_layout_.qsa_pooled_layer_bytes,
+              qsa_pooled_[index].bytes());
+        visit(std::size_t{0}, qsa_tail_[index].data,
+              host_layout_.qsa_tail->offset + layer * host_layout_.qsa_tail_layer_bytes,
+              qsa_tail_[index].bytes());
+        visit(std::size_t{0}, qsa_tail_axes_[index].data,
+              host_layout_.qsa_tail_axes->offset + layer * host_layout_.qsa_tail_axes_layer_bytes,
+              qsa_tail_axes_[index].bytes());
+    }
+}
+
 void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView destination,
-                                        RankStreams streams) const {
+                                        RankStreams streams, cudaStream_t qsa_stream,
+                                        std::uint32_t qsa_lane) const {
     validate_slot(source, slot_count(), "StateImage copy-to-host source is out of range");
     validate_host_layout(destination.layout, destination.data);
     for_each_host_component(
@@ -718,10 +846,22 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
                                        cudaMemcpyDeviceToHost, streams[rank]);
             });
         });
+    if (host_layout_.qsa_pooled && qsa_lane != 0xFFFFFFFFU) {
+        const cudaStream_t qsa_copy = qsa_stream != nullptr ? qsa_stream : streams[0];
+        const HoldingDeviceBinding bind(rank_devices_[0]);
+        for_each_qsa_component(
+            qsa_lane, [&](std::size_t, void* device, std::size_t offset, std::size_t bytes) {
+                queue_host_copy(qsa_copy, [&] {
+                    return cudaMemcpyAsync((destination.data + offset), device, bytes,
+                                           cudaMemcpyDeviceToHost, qsa_copy);
+                });
+            });
+    }
 }
 
 void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::int32_t destination,
-                                          RankStreams streams) {
+                                          RankStreams streams, cudaStream_t qsa_stream,
+                                          std::uint32_t qsa_lane, bool include_qsa) {
     validate_slot(destination, slot_count(),
                   "StateImage copy-from-host destination is out of range");
     validate_host_layout(source.layout, source.data);
@@ -733,6 +873,17 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
                                        streams[rank]);
             });
         });
+    if (include_qsa && host_layout_.qsa_pooled && qsa_lane != 0xFFFFFFFFU) {
+        const cudaStream_t qsa_copy = qsa_stream != nullptr ? qsa_stream : streams[0];
+        const HoldingDeviceBinding bind(rank_devices_[0]);
+        for_each_qsa_component(
+            qsa_lane, [&](std::size_t, void* device, std::size_t offset, std::size_t bytes) {
+                queue_host_copy(qsa_copy, [&] {
+                    return cudaMemcpyAsync(device, (source.data + offset), bytes,
+                                           cudaMemcpyHostToDevice, qsa_copy);
+                });
+            });
+    }
 }
 
 namespace {
@@ -765,8 +916,9 @@ void validate_segments(std::size_t segment_count, std::size_t segment_bytes,
 
 void StateImageDevicePool::copy_to_host_segments(std::int32_t source,
                                                  std::span<std::byte* const> segments,
-                                                 std::size_t segment_bytes,
-                                                 RankStreams streams) const {
+                                                 std::size_t segment_bytes, RankStreams streams,
+                                                 bool include_qsa, cudaStream_t qsa_stream,
+                                                 std::uint32_t qsa_lane) const {
     validate_slot(source, slot_count(), "StateImage segmented D2H source is out of range");
     validate_segments(segments.size(), segment_bytes, host_layout_.image_bytes);
     for_each_host_component(
@@ -782,46 +934,45 @@ void StateImageDevicePool::copy_to_host_segments(std::int32_t source,
                     });
                 });
         });
-}
-
-void StateImageDevicePool::copy_to_host_range(std::int32_t source, std::size_t begin,
-                                              std::size_t bytes, std::byte* destination,
-                                              RankStreams streams) const {
-    validate_slot(source, slot_count(), "StateImage ranged D2H source is out of range");
-    if (destination == nullptr || begin > host_layout_.image_bytes ||
-        bytes > host_layout_.image_bytes - begin) {
-        throw std::invalid_argument("StateImage ranged D2H copy is outside the image");
-    }
-    for_each_host_component(
-        source, [&](std::size_t rank, void* device, std::size_t offset, std::size_t count) {
-            const std::size_t first = std::max(offset, begin);
-            const std::size_t last  = std::min(offset + count, begin + bytes);
-            if (first >= last) { return; }
-            const HoldingDeviceBinding bind(rank_devices_[rank]);
-            queue_host_copy(streams[rank], [&] {
-                return cudaMemcpyAsync(destination + (first - begin),
-                                       static_cast<const std::byte*>(device) + (first - offset),
-                                       last - first, cudaMemcpyDeviceToHost, streams[rank]);
+    if (include_qsa && host_layout_.qsa_pooled && qsa_lane != 0xFFFFFFFFU) {
+        const cudaStream_t qsa_copy = qsa_stream != nullptr ? qsa_stream : streams[0];
+        const HoldingDeviceBinding bind(rank_devices_[0]);
+        for_each_qsa_component(
+            qsa_lane, [&](std::size_t, void* device, std::size_t offset, std::size_t bytes) {
+                split_segments(
+                    offset, bytes, segment_bytes,
+                    [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t count) {
+                        queue_host_copy(qsa_copy, [&] {
+                            return cudaMemcpyAsync(segments[segment] + within,
+                                                   static_cast<const std::byte*>(device) + done, count,
+                                                   cudaMemcpyDeviceToHost, qsa_copy);
+                        });
+                    });
             });
-        });
+    }
 }
 
 void StateImageDevicePool::copy_from_host_segments(std::span<const std::byte* const> segments,
                                                    std::size_t segment_bytes,
-                                                   std::int32_t destination, RankStreams streams) {
+                                                   std::int32_t destination, RankStreams streams,
+                                                   cudaStream_t qsa_stream,
+                                                   std::uint32_t qsa_lane) {
     for (std::uint32_t layer = 0; layer < host_layout_.spec.linear.layers; ++layer) {
         copy_from_host_segments(
             segments, segment_bytes, destination,
-            StateImagePart{.kind = StateImagePart::Kind::LinearLayer, .layer = layer}, streams);
+            StateImagePart{.kind = StateImagePart::Kind::LinearLayer, .layer = layer}, streams,
+            qsa_stream, qsa_lane);
     }
     copy_from_host_segments(segments, segment_bytes, destination,
-                            StateImagePart{.kind = StateImagePart::Kind::Rest}, streams);
+                            StateImagePart{.kind = StateImagePart::Kind::Rest}, streams, qsa_stream,
+                            qsa_lane);
 }
 
 void StateImageDevicePool::copy_from_host_segments(std::span<const std::byte* const> segments,
                                                    std::size_t segment_bytes,
                                                    std::int32_t destination, StateImagePart part,
-                                                   RankStreams streams) {
+                                                   RankStreams streams, cudaStream_t qsa_stream,
+                                                   std::uint32_t qsa_lane) {
     validate_slot(destination, slot_count(),
                   "StateImage segmented H2D destination is out of range");
     validate_segments(segments.size(), segment_bytes, host_layout_.image_bytes);
@@ -839,6 +990,23 @@ void StateImageDevicePool::copy_from_host_segments(std::span<const std::byte* co
                     });
                 });
         });
+    if (part.kind == StateImagePart::Kind::Rest && host_layout_.qsa_pooled &&
+        qsa_lane != 0xFFFFFFFFU) {
+        const cudaStream_t qsa_copy = qsa_stream != nullptr ? qsa_stream : streams[0];
+        const HoldingDeviceBinding bind(rank_devices_[0]);
+        for_each_qsa_component(
+            qsa_lane, [&](std::size_t, void* device, std::size_t offset, std::size_t bytes) {
+                split_segments(
+                    offset, bytes, segment_bytes,
+                    [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t count) {
+                        queue_host_copy(qsa_copy, [&] {
+                            return cudaMemcpyAsync(static_cast<std::byte*>(device) + done,
+                                                   segments[segment] + within, count,
+                                                   cudaMemcpyHostToDevice, qsa_copy);
+                        });
+                    });
+            });
+    }
 }
 
 } // namespace ninfer::models::qwen3_5

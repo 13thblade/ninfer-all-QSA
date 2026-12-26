@@ -1,5 +1,5 @@
 // Host-only oracle for the QSA streamed-KV fallback: the per-lane overflow words folded into a
-// round mask, the K/V-only gate under streaming, and the device-side degradation rules. The
+// round mask, staging-cache validity and the device-side degradation rules. The
 // kernel's column-0 placement and shortlist truncation are exercised separately by
 // tests/ops/test_kv_stream.cpp.
 
@@ -16,7 +16,6 @@ using ninfer::models::qwen3_5::qsa_stream_stage_stale;
 using ninfer::models::qwen3_5::detail::fold_qsa_stream_lane;
 using ninfer::models::qwen3_5::detail::kQsaStreamOverflowDraftOnly;
 using ninfer::models::qwen3_5::detail::kQsaStreamOverflowUnsafe;
-using ninfer::models::qwen3_5::detail::kv_only_pass_supported;
 using ninfer::models::qwen3_5::detail::qsa_stream_degraded_extent;
 using ninfer::models::qwen3_5::detail::qsa_stream_worst_code;
 
@@ -52,10 +51,8 @@ int main() {
     failures += check(!fold_qsa_stream_lane(unsafe.data(), 4, 1, unsafe_mask),
                       "a dirty column 0 shortlist cannot be degraded in place");
 
-    // The K/V-only fast path writes the last layer's rows into the device text-KV view. With the
-    // authoritative copy on pinned host memory and a single shared staging layer, it is invalid.
-    static_assert(kv_only_pass_supported(false));
-    static_assert(!kv_only_pass_supported(true));
+    // With QSA the K/V-only fast path is disabled in TextContext itself (it would skip the last
+    // layer's indexer append); non-QSA models keep it.
 
     // An overflowed lane offers no drafts: the acceptance kernel then licenses column 0's target
     // token with its own lengths/anchors/selected-hidden bookkeeping. Clean lanes keep their extent.

@@ -18,13 +18,8 @@ void expect(bool condition, std::string_view message) {
     std::cerr << "FAIL: " << message << '\n';
 }
 
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-q36::StateImageDeviceLayout plan(bool dflash, bool sealed = false) {
-    q36::StateImageSpec spec{
-=======
 q36::StateImageSpec base_spec() {
     return q36::StateImageSpec{
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
         .linear =
             {
                 .layers         = 2,
@@ -40,7 +35,7 @@ q36::StateImageSpec base_spec() {
     };
 }
 
-q36::StateImageDeviceLayout plan(bool dflash) {
+q36::StateImageDeviceLayout plan(bool dflash, bool sealed = false) {
     q36::StateImageSpec spec = base_spec();
     if (dflash) {
         spec.dflash_local =
@@ -65,8 +60,6 @@ q36::StateImageDeviceLayout plan_qsa(std::uint32_t lanes = 1) {
     std::vector<ninfer::TensorRegion> axes;
     for (std::uint32_t lane = 0; lane < lanes; ++lane) {
         for (std::uint32_t layer = 0; layer < spec.qsa->layers; ++layer) {
-            (void)lane;
-            (void)layer;
             planes.push_back(builder.add_tensor(
                 ninfer::DType::FP32,
                 {spec.qsa->head_dim,
@@ -109,7 +102,6 @@ int main() {
                    common_work.copy_operations + local_work.copy_operations,
            "full DFlash StateImage work is not common plus local state");
 
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     expect(q36::in_place_state_transfer_work(common.host).payload_bytes == 0,
            "a state without in-place parts has in-place work");
 
@@ -122,8 +114,8 @@ int main() {
            "the sealed edges of a host image have another size");
     expect(in_place_work.payload_bytes == local_bytes + edge_bytes &&
                sealed_work.payload_bytes == full_work.payload_bytes + edge_bytes,
-           "a fork's work does not count the sealed edges");
-=======
+           "in-place work does not count the sealed edges");
+
     // QSA: the image carries every full-attention layer's pooled block keys, the live tail and
     // the tail axes, on top of the common state.
     const q36::StateImageDeviceLayout qsa = plan_qsa();
@@ -178,7 +170,6 @@ int main() {
     expect(qsa_two_work.payload_bytes == common_work.payload_bytes + qsa_two_bytes &&
                qsa_two_work.copy_operations == common_work.copy_operations + 3 * 3,
            "two-lane QSA StateImage work is still one lane's worth of QSA state");
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

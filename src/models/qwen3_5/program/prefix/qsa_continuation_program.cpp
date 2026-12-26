@@ -75,20 +75,6 @@ void ProgramImpl::qsa_end_lane_tenure(std::uint32_t lane) noexcept {
     ++generation;
     if (generation == 0) { ++generation; }
     invalidate_lane_staging(*qsa_stream_state, lane);
-    // --hostKV-resident: the lane's SSD tier files and hot pools belong to the tenure too; drain
-    // the device stream that may still read/write them, then truncate and reset every layer.
-    if (qsa_stream_state->ssd != nullptr) {
-        qsa_ssd_reset_pending[lane] = true;
-        try {
-            (void)ninfer::wait_for_stream(device.stream);
-            qsa_stream_state->ssd->reset_lane(lane);
-            qsa_ssd_reset_pending[lane] = false;
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "QSA SSD lane %u reset deferred: %s\n", lane, error.what());
-        } catch (...) {
-            std::fprintf(stderr, "QSA SSD lane %u reset deferred\n", lane);
-        }
-    }
 }
 
 void ProgramImpl::qsa_drop_lane_retention(std::uint32_t lane, bool save_image) noexcept {

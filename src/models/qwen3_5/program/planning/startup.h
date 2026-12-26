@@ -25,7 +25,6 @@ namespace ninfer::models::qwen3_5::detail {
 
 using TensorLayout = TensorRegion;
 
-int qsa_lookahead_layers();
 
 // Columns a causal-scoring flush projects through the head: 1024, or 512 with FP32 logits, so the
 // logits tile keeps its bytes.
@@ -164,9 +163,10 @@ struct SequencePlanningInputs {
     // --qwen38-27b-qsa: the full-attention layers run the artifact's QSA block indexer
     // (ops::qsa_indexer, ops::sparse_softmax_attention) instead of dense attention.
     bool qsa                               = false;
-    // --qsa-prefill: prefill runs the sparse branch too. Resolved from the flag, falling
-    // back to NINFER_QSA_DENSE_PREFILL=0; false keeps prefill dense.
+    // --qsa-prefill: prefill runs the sparse branch too; false (default) keeps prefill dense.
     bool qsa_prefill                       = false;
+    std::uint32_t qsa_lookahead_distance       = 0;
+    std::uint32_t qsa_lookahead_distance       = 0;
     // --kv-resident: positions of each QSA full-attention layer's KV kept on the
     // device; a longer context streams the rest from pinned host memory. Zero
     // keeps every layer fully resident. This is the resolved value: an unset
@@ -174,10 +174,6 @@ struct SequencePlanningInputs {
     // experts -> all resident, host/disk experts -> kDefaultKvResidentPositions).
     // Only meaningful with `qsa`.
     std::uint32_t kv_resident_positions     = 0;
-    // --hostKV-resident: positions of each (lane, layer>=1) pinned host hot pool in front of
-    // the per-layer SSD KV files. Zero keeps the SSD tier off (every layer uses its host copy).
-    std::uint32_t host_kv_resident_positions = 0;
-    std::string kv_ssd_dir;
     std::uint32_t draft_window              = 0;
     std::uint32_t lookup_ngram             = 0;
     MtpDraftPolicy mtp_policy               = MtpDraftPolicy::Fixed;
@@ -233,8 +229,6 @@ struct SequencePlanImpl {
     bool qsa                               = false;
     bool qsa_prefill                       = false;
     std::uint32_t kv_resident_positions     = 0;
-    std::uint32_t host_kv_resident_positions = 0;
-    std::string kv_ssd_dir;
     // Derived stream geometry: device pool slots (4 tokens each), the widest
     // call that may resolve from the pool, total 4-token blocks and 64-token
     // pages of the host copy. All zero when streaming is off.
@@ -246,7 +240,6 @@ struct SequencePlanImpl {
     // A QSA history window wider than the artifact's whose stream pool no longer fits the
     // context, so streaming is off and every full-attention layer stays resident. Planning has
     // no observer, so the engine publishes this. Empty otherwise.
-    std::string stream_warning;
     std::uint32_t draft_window              = 0;
     std::uint32_t lookup_ngram             = 0;
     MtpDraftPolicy mtp_policy               = MtpDraftPolicy::Fixed;

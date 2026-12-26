@@ -827,22 +827,15 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
             return false;
         }
     }
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     if (tail != 0 && snapshot.tail_device_copy == pc::CopyState::Filling) { return false; }
-    const bool tail_restore  = tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
-    const bool image_restore = reuse != 0 && snapshot.device_slot == pc::kNoId;
-=======
-    const bool tail_restore = tail != 0 && snapshot.tail_device_copy != pc::CopyState::Resident;
-    // --qwen38-27b-qsa: a snapshot's QSA state lives in its Host replica (the shared device planes
-    // hold the live sequence's), so a QSA image restores from the Host whenever the replica is
-    // there, even beside a Device slot. An image the restore must take from the Host but that has
-    // no Host replica cannot resume; the admission re-plans toward a shallower source or the root.
-    const bool qsa_host_image = qsa_indexer_state.has_value() &&
-                                snapshot.host == pc::CopyState::Resident;
-    const bool image_restore = reuse != 0 &&
-                               (snapshot.device_slot == pc::kNoId || qsa_host_image);
+    const bool tail_restore = tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
+    // Under QSA the shared per-lane indexer planes cannot be restored by copy_slot: every reuse
+    // restores the snapshot's Host replica onto the destination lane, or replans another source
+    // when that replica is not Host-resident (never a Device copy_slot fallback).
+    const bool qsa_host_image = qsa_indexer_state.has_value();
+    const bool image_restore  = reuse != 0 &&
+                                (snapshot.device_slot == pc::kNoId || qsa_host_image);
     if (image_restore && snapshot.host != pc::CopyState::Resident) { return false; }
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     const bool backend_pool  = backend_kv_pages != nullptr;
     const auto restored = static_cast<std::uint32_t>(host_only.size()) + (tail_restore ? 1U : 0U);
     const std::uint32_t text_need = quote.text_kv_page_entitlement - full + restored;
@@ -1433,12 +1426,8 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.tap_frontier = tap.frontier;
         }
         (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-                                                 compute_streams, device.transfer_stream);
-=======
-                                                 device.stream, device.transfer_stream,
+                                                 compute_streams, device.transfer_stream,
                                                  sequence.lane);
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     }
 }
 
@@ -1884,13 +1873,8 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
                         (void)hybrid_->start_snapshot_host_write(
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
                             published.snapshot, lane_state.superseded_tap, compute_streams,
-                            device.transfer_stream);
-=======
-                            published.snapshot, lane_state.superseded_tap, device.stream,
                             device.transfer_stream, lane);
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
                     } else {
                         state_store->thaw(image);
                     }

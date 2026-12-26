@@ -16,7 +16,6 @@
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
-#include "models/qwen3_5/execution/rope_axes.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
 #include "models/qwen3_5/execution/steering.h"
@@ -396,22 +395,26 @@ private:
     struct QsaCallPart {
         std::int32_t column = 0;
         std::int32_t width  = 0;
+        // A branched-read block part that keeps no state: index into tail/tail_axes scratch
+        // only, leaving the lane's persistent indexer tail at the prompt frontier.
+        bool branch = false;
     };
     [[nodiscard]] std::vector<QsaCallPart> qsa_call_parts(std::int32_t total) const;
     // The indexer of one call part: its query and key projections of `hidden` (the normalized
     // residual in `basis`), the pool append, and (unless `dense_prefill`) the block selection,
     // written into the caller's `selected` [block_budget, width] and `counts` [width] planes.
     // The caller owns the planes so a lookahead preparation can keep them across layers; the
-    // call's own scratch is transient.
+    // call's own scratch is transient. When `branch` is true, tail/tail_axes are advanced in a
+    // per-call scratch copy of the lane's frontier tail so the persistent tail never moves.
     void qsa_indexer_append_select(const QsaIndexerParameters& qsa, const Tensor& hidden,
                                    InputBasis basis, const Tensor& call_positions,
                                    const Tensor& rope_positions, std::int32_t part_column,
                                    std::int32_t width, std::uint32_t lane,
                                    int full_attention_index, Phase phase, bool dense_prefill,
-                                   Tensor* selected, Tensor* counts, cudaStream_t stream);
-    // Whether a call of `phase` skips the indexer's selection (a dense prefill), as run_qsa
-    // decides it: --qsa-prefill forces the sparse route, NINFER_QSA_DENSE_PREFILL=0 does too,
-    // and the default keeps prefill dense.
+                                   Tensor* selected, Tensor* counts, cudaStream_t stream,
+                                   bool branch = false);
+    // Whether a call of `phase` skips the indexer's selection (a dense prefill): true for
+    // prefill unless qsa_prefill_ is set; false for decode and verify.
     [[nodiscard]] bool qsa_dense_prefill(Phase phase) const noexcept;
     // `kv_only` appends the layer's K/V rows and returns before its attention output.
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase,
@@ -622,8 +625,7 @@ private:
     Tensor& prefill_hidden_;
     std::uint32_t prefill_chunk_;
     bool fast_prefill_kernel_ = false;
-    // --qsa-prefill overrides the legacy NINFER_QSA_DENSE_PREFILL env read below; when unset
-    // (false) that env still decides. See TextContext::run_qsa's dense_prefill_opt.
+    // --qsa-prefill: run prefill on the QSA sparse branch; false (default) keeps prefill dense.
     bool qsa_prefill_ = false;
     std::uint32_t text_kv_base_;
     const Tensor* active_cache_positions_                                          = nullptr;
@@ -693,11 +695,8 @@ private:
     // --qwen38-27b-qsa: the row-bound KV view of each part of the current sparse call, in
     // part order; empty falls back to the single-sequence view `kv_`.
     std::vector<qwen3_5::PagedKVCacheView> qsa_kv_views_;
-    // --qsa-lookahead (NINFER_QSA_LOOKAHEAD=1, read at the start of every pass): the indexer of
-    // each full-attention layer after the first runs three layers early, at the end of the
-    // previous full-attention layer. Off by default.
     bool qsa_lookahead_ = false;
-    int qsa_lookahead_distance_ = 4;
+    int qsa_lookahead_distance_ = 0;
     // The selection prepared at the previous full-attention layer's end for the next one. The
     // planes live in workspace from the pass's first preparation until the pass ends and every
     // preparing layer of the pass reuses them; `target_full_index` is -1 when nothing is pending.

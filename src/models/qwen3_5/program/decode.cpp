@@ -758,15 +758,10 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), read_ahead.get(),
-             weight_ahead.get()},
-=======
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill,
              mtp_attention_window, experts.get(), steering.get(),
-             qsa_indexer_state ? &*qsa_indexer_state : nullptr, read_ahead.get()},
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
+             qsa_indexer_state ? &*qsa_indexer_state : nullptr, read_ahead.get(),
+             weight_ahead.get()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -940,15 +935,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                            std::span<const std::uint32_t>(room.data(), lanes.size()), cohort_key),
                        1U, draft_window);
     }
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     const std::uint32_t width     = verify_window + 1;
     const std::uint32_t proposals = copy_round ? draft_window : verify_window;
-=======
-    const std::uint32_t width = verify_window + 1;
     if (qsa_indexer_state && width > capacity - maximum_frontier) {
         throw std::logic_error("QSA MTP verification exceeds its planned context budget");
     }
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
 
     const auto started = Clock::now();
     try {
@@ -1043,14 +1034,9 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         execution::MtpBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
-=======
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill,
              mtp_attention_window, experts.get(), steering.get(),
-             qsa_indexer_state ? &*qsa_indexer_state : nullptr},
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
+             qsa_indexer_state ? &*qsa_indexer_state : nullptr, nullptr, weight_ahead.get()},
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
@@ -1367,13 +1353,9 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-             proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
-=======
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, qsa_prefill,
-             mtp_attention_window, experts.get(), steering.get()},
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
+             mtp_attention_window, experts.get(), steering.get(), nullptr, nullptr,
+             weight_ahead.get()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

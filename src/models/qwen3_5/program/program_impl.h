@@ -1062,6 +1062,7 @@ public:
     const bool fast_prefill_kernel;
     // --qsa-prefill: prefill takes the QSA sparse branch; false keeps it dense.
     const bool qsa_prefill;
+    const std::uint32_t qsa_lookahead_distance;
     const std::uint32_t draft_window;
     const std::uint32_t lookup_ngram;
     const MtpDraftPolicy mtp_policy;
@@ -1188,11 +1189,6 @@ public:
     // stay per lane and the next sequence on a lane reuses them from position zero.
     std::optional<qwen3_5::QsaStreamState> qsa_stream_state;
     std::vector<std::unique_ptr<PinnedHostBuffer>> qsa_stream_host;
-    // --hostKV-resident: the SSD tier for layers 1.. (owned here; its worker thread and pinned
-    // buffers are destroyed with it, after the compute streams are drained).
-    std::unique_ptr<ops::QsaSsdTier> qsa_ssd_tier;
-    // A failed terminal reset quarantines the lane until admission retries it successfully.
-    std::array<bool, kMaximumConcurrency> qsa_ssd_reset_pending{};
     // --kv-resident: one device word per lane, zeroed before each decode round and set by the
     // resolve kernels to the worst overflow code any of the lane's layers reported. The MTP
     // acceptance path reads it on the device, before the host synchronization point.
@@ -1207,25 +1203,6 @@ public:
     // Lanes whose stream pool overflowed in the round just synchronized. A round keeps column 0's
     // shortlist complete and degrades to accepting column 0 alone instead of aborting the request.
     std::uint32_t qsa_stream_overflow_mask = 0;
-    // --qwen38-27b-qsa (Legacy cache): the continuation that last wrote each lane's QSA
-    // planes (the indexer state and, under --kv-resident, that lane's pinned KV copy). The
-    // Legacy StateImage carries no QSA region, so a catalogued continuation can resume its
-    // prefix only on the lane that still holds its planes: the engine admits to the lowest
-    // free lane, and a prefill starting at position zero repools the assigned lane from
-    // block zero. `kNoQsaLaneOwner`, which no live slot carries, means none. Under the
-    // hybrid cache the image carries the QSA region and a restore lands it in the
-    // destination lane, so no gate applies there (the tracking stays current anyway).
-    static constexpr std::uint32_t kNoQsaLaneOwner = 0xFFFFFFFFU;
-    std::array<std::uint32_t, kMaximumConcurrency> qsa_lane_owner{};
-    std::array<std::uint64_t, kMaximumConcurrency> qsa_lane_generation{};
-    [[nodiscard]] bool owns_qsa_lane(std::uint32_t lane, std::uint32_t continuation_index,
-                                     std::uint64_t generation) const noexcept {
-        return lane < max_concurrency && qsa_lane_owner[lane] == continuation_index &&
-               qsa_lane_generation[lane] == generation;
-    }
-    [[nodiscard]] bool qsa_cache_carries_indexer_state() const noexcept {
-        return context_cache.enabled && context_cache.mode == ContextCacheMode::Hybrid;
-    }
     // --qwen38-27b-qsa (streamed tier): what each lane's authoritative KV covers, the pair a
     // three-way resume compares against (upstream's slot.fed / slot.anchor). Advanced where the KV
     // frontier advances (commit/trim), started when a sequence takes the lane, cleared when the
@@ -1264,14 +1241,6 @@ public:
                                const SequenceState& sequence);
     void qsa_note_lane_frontier(const SequenceState& sequence, std::uint32_t frontier);
     void qsa_clear_lane_prefix(std::uint32_t lane) noexcept;
-    // The lowest lane with no active continuation: the one admission would take next.
-    // `kNoQsaLaneOwner` when every lane is taken.
-    [[nodiscard]] std::uint32_t lowest_free_lane() const noexcept {
-        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            if (active_continuations[lane] >= continuation_capacity) { return lane; }
-        }
-        return kNoQsaLaneOwner;
-    }
     std::optional<Tensor> score_hidden;
     Tensor sampling_config;
     // Each lane's MTP proposal sampler; unbound without MTP or --gumbel-sampling.

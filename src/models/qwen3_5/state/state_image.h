@@ -37,11 +37,21 @@ struct SealedEdgeStateSpec {
     std::int32_t head_dim = 0;
 };
 
+// QSA block indexer state carried by a snapshot's Host replica: pooled keys per block,
+// the incomplete block's raw tail and its M-RoPE axes. Tail scratch and verify records stay out.
+struct QsaStateSpec {
+    std::uint32_t layers   = 0; // full-attention layers carrying the indexer
+    std::int32_t  head_dim = 0;
+    std::uint32_t blocks   = 0; // pooled slots: capacity / compress_ratio + 1
+    std::uint32_t tail     = 0; // compress_ratio - 1
+};
+
 struct StateImageSpec {
     LinearAttentionStatePoolSpec linear;
     std::int32_t hidden = 0;
     std::optional<DFlashLocalStateSpec> dflash_local;
     std::optional<SealedEdgeStateSpec> sealed_edges;
+    std::optional<QsaStateSpec> qsa;
 };
 
 struct StateImageHostLayout {
@@ -57,6 +67,12 @@ struct StateImageHostLayout {
     // [layer][keys, values][KV head][page]
     std::optional<LayoutRegion> sealed_edges;
     std::size_t sealed_edge_role_bytes = 0;
+    std::optional<LayoutRegion> qsa_pooled;
+    std::size_t qsa_pooled_layer_bytes = 0;
+    std::optional<LayoutRegion> qsa_tail;
+    std::size_t qsa_tail_layer_bytes = 0;
+    std::optional<LayoutRegion> qsa_tail_axes;
+    std::size_t qsa_tail_axes_layer_bytes = 0;
     std::size_t image_bytes            = 0;
 };
 
@@ -85,6 +101,17 @@ struct SealedEdgeShard {
     std::int32_t kv_heads     = 0;
 };
 
+// Shared per-lane QSA indexer planes an image's QSA region copies from/into. Each plane is
+// FP32 [head_dim, blocks + 2*tail] ([pooled | live tail | tail_scratch]); `tail_axes` is I32 [3,3].
+// Indexed lane * layers + layer. The image captures/restores the `qsa_lane` named by the caller.
+struct QsaStateDeviceLayout {
+    std::vector<TensorRegion> planes;
+    std::vector<TensorRegion> tail_axes;
+    std::uint32_t lanes  = 1;
+    std::uint32_t blocks = 0;
+    std::uint32_t tail   = 0;
+};
+
 struct StateImageDeviceLayout {
     // One shard per rank that holds Linear Attention layers, in layer order, and each shard's pool.
     // The continuation hidden and the DFlash local state stay on rank 0.
@@ -95,6 +122,7 @@ struct StateImageDeviceLayout {
     // Each shard's store: [slot][layer][keys, values][KV head][page].
     std::vector<SealedEdgeShard> sealed_edge_shards;
     std::vector<LayoutRegion> sealed_edges;
+    std::optional<QsaStateDeviceLayout> qsa;
     StateImageHostLayout host;
 };
 
@@ -257,25 +285,35 @@ public:
     void copy_slot(std::int32_t source, std::int32_t destination, RankStreams streams = {});
     // The in-place part of the state alone; nothing where there is none.
     void copy_in_place(std::int32_t source, std::int32_t destination, RankStreams streams = {});
+    // QSA region on `qsa_lane`'s shared planes (rides on `qsa_stream` when given, else streams[0]).
+    // Unspecified qsa_lane (0xFFFFFFFFU) or include_qsa=false never touches QSA planes: a generic
+    // caller can never read or overwrite lane 0's QSA state by accident.
     void copy_to_host(std::int32_t source, HostStateImageView destination,
-                      RankStreams streams = {}) const;
+                      RankStreams streams = {}, cudaStream_t qsa_stream = nullptr,
+                      std::uint32_t qsa_lane = 0xFFFFFFFFU) const;
     void copy_from_host(HostStateImageConstView source, std::int32_t destination,
-                        RankStreams streams = {});
+                        RankStreams streams = {}, cudaStream_t qsa_stream = nullptr,
+                        std::uint32_t qsa_lane = 0xFFFFFFFFU, bool include_qsa = false);
     // Segmented host images: the packed host image byte o lives at
     // segments[o / segment_bytes] + o % segment_bytes (fixed-size slabs of a shared pinned pool).
     void copy_to_host_segments(std::int32_t source, std::span<std::byte* const> segments,
-                               std::size_t segment_bytes, RankStreams streams = {}) const;
+                               std::size_t segment_bytes, RankStreams streams = {},
+                               bool include_qsa = false, cudaStream_t qsa_stream = nullptr,
+                               std::uint32_t qsa_lane = 0xFFFFFFFFU) const;
     // The bytes [begin, begin + bytes) of the packed host image.
     void copy_to_host_range(std::int32_t source, std::size_t begin, std::size_t bytes,
                             std::byte* destination, RankStreams streams = {}) const;
     void copy_from_host_segments(std::span<const std::byte* const> segments,
                                  std::size_t segment_bytes, std::int32_t destination,
-                                 RankStreams streams = {});
+                                 RankStreams streams = {}, cudaStream_t qsa_stream = nullptr,
+                                 std::uint32_t qsa_lane = 0xFFFFFFFFU);
     // One part of the image, so a restore can land the state a forward pass reads first ahead of
-    // the rest.
+    // the rest. The QSA region belongs to the Rest part and lands on `qsa_lane` when specified.
     void copy_from_host_segments(std::span<const std::byte* const> segments,
                                  std::size_t segment_bytes, std::int32_t destination,
-                                 StateImagePart part, RankStreams streams);
+                                 StateImagePart part, RankStreams streams,
+                                 cudaStream_t qsa_stream = nullptr,
+                                 std::uint32_t qsa_lane = 0xFFFFFFFFU);
 
 private:
     void validate_host_layout(const StateImageHostLayout* layout, const std::byte* data) const;
@@ -289,6 +327,10 @@ private:
     void for_each_host_component(std::int32_t slot, Visit&& visit) const;
     template <class Visit>
     void for_each_host_component(std::int32_t slot, StateImagePart part, Visit&& visit) const;
+    // The shared QSA planes of `qsa_lane` as (rank, device pointer, packed host offset, bytes),
+    // pooled, tail, tail_axes per layer.
+    template <class Visit>
+    void for_each_qsa_component(std::uint32_t qsa_lane, Visit&& visit) const;
 
     std::vector<StateImageShard> shards_;
     // Where each shard's part of a layer's state starts in the host image's layer: the bytes of the
@@ -303,6 +345,9 @@ private:
     std::optional<CyclicKVCache> dflash_local_;
     std::vector<SealedEdgeShard> edge_shards_;
     std::vector<std::byte*> edge_stores_;
+    std::vector<Tensor> qsa_pooled_;
+    std::vector<Tensor> qsa_tail_;
+    std::vector<Tensor> qsa_tail_axes_;
     StateImageHostLayout host_layout_;
 };
 

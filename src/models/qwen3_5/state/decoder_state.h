@@ -4,7 +4,6 @@
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 #include "ninfer/ops/kv_stream.h"
-#include "ninfer/ops/qsa_ssd_kv.h"
 
 #include <array>
 #include <cstddef>
@@ -71,18 +70,8 @@ struct QsaIndexerState {
     // off. Hanging it off the indexer state lets run_qsa reach both without
     // threading a second pointer through every TextContext construction site.
     QsaStreamState* stream = nullptr;
-};
-
-// One segment of a lane's prefix for the streamed tier: a contiguous run of prefix
-// blocks [first_block, first_block + count) whose host copy lives in one writer's
-// per-sequence stream image (the index's per-node host_image, grouped at stage).
-// The lane's prefix [0, resume_block) tiles by the segments in prompt order; the
-// boundary block's tail columns are restored into the lane's own page at admission,
-// so block resume_block and on read from the lane's own buffer.
-struct QsaStreamPrefixSegment {
-    std::uint32_t image       = 0; // stream image id (the backend slot the index binds)
-    std::uint32_t first_block = 0;
-    std::uint32_t count       = 0;
+    // --qsa-lookahead: configured selection lookahead distance (0 off, 4 l-4, 8 l-8).
+    std::uint32_t lookahead_distance = 0;
 };
 
 // --kv-resident under QSA: one streamed sparse-attention layer. `host` is the
@@ -108,20 +97,6 @@ struct QsaStreamState {
     Tensor identity; // device I32 [pages], 0..pages-1, shared by every lane
     // One per (lane, layer), indexed lane * layers + layer.
     std::vector<QsaStreamLayerState> layer_states;
-    // Streamed tier: the prefix [0, resume_block) of each lane, tiled by the writers'
-    // stream images in prompt order (one entry per (image, first_block, count) run);
-    // empty until a lane resumes over a prefix the read path picks its segments from.
-    std::vector<std::vector<QsaStreamPrefixSegment>> lane_prefix;
-    // The kernel-readable mirror of each lane's segments (one pinned buffer per lane,
-    // holding KvStreamPrefixSegment records {base, first_block, count} the stream copy
-    // kernel reads in place; the segment's base names the writer's stream image buffer).
-    std::vector<std::unique_ptr<PinnedHostBuffer>> lane_prefix_tables;
-    // Bytes of one streamed block record within a prefix source (the Host slab record).
-    std::uint64_t record_stride = 0;
-    // Per streamed layer, the offset of each plane within one block record (layer page
-    // offset plus the plane's within-page offset); planes past the layout's count are
-    // unused by the copy kernel.
-    std::vector<std::array<std::uint64_t, 4>> layer_plane_offset;
     // The one remaining device text-KV layer, reused as a fully resident
     // 64-position staging copy shared by every QSA layer. `stage()` fills it
     // from that layer's pinned host copy before a wide call reads it.
@@ -138,15 +113,9 @@ struct QsaStreamState {
     // on every release, and a fresh tenure's generation never equals the staged one.
     std::vector<std::uint64_t> lane_generation;
     std::uint64_t staged_generation = 0;
-    // The SSD tier (--hostKV-resident): layers 1.. (L07 on) keep their authoritative KV in
-    // per-(lane, layer) SSD files behind a pinned host hot pool; layer 0 (L03) keeps the
-    // original pinned host copy. Null when the tier is off (every layer uses its host copy).
-    ops::QsaSsdTier* ssd = nullptr;
-    // Host pinned (layer 0, every lane) and device staging bytes, reported at startup.
-    // ssd_bytes is the tier's pinned hot pools, maps, gather read slots and mailboxes.
+    // Pinned host KV bytes and device staging bytes, reported at startup.
     std::uint64_t host_bytes    = 0;
     std::uint64_t staging_bytes = 0;
-    std::uint64_t ssd_bytes     = 0;
 };
 
 [[nodiscard]] inline bool qsa_stream_stage_stale(const QsaStreamState& stream, std::uint32_t lane,

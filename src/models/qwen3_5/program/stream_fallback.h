@@ -11,13 +11,6 @@ inline constexpr std::uint32_t kQsaStreamLaneMaskBits = 32;
 inline constexpr std::int32_t kQsaStreamOverflowDraftOnly = 1;
 inline constexpr std::int32_t kQsaStreamOverflowUnsafe    = 2;
 
-// A K/V-only pass appends the last layer's rows straight into the device text-KV view. Under
-// --kv-resident the authoritative copy is the pinned host layer and the device text cache has a
-// single shared staging layer, so the pass has neither the layers it indexes nor the right
-// destination. The prefill planner turns it off at its only entry point.
-[[nodiscard]] constexpr bool kv_only_pass_supported(bool qsa_stream_active) noexcept {
-    return !qsa_stream_active;
-}
 
 // The device-side fallback: an overflowed lane offers no drafts to the acceptance kernel, so it
 // commits column 0 alone with the kernel's own complete bookkeeping.

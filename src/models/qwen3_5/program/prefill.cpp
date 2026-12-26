@@ -7,7 +7,7 @@
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/kv_stream.h"
-#include "ninfer/ops/qsa_indexer.h"
+#include "ninfer/ops/qsa_indexer27b.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scalar.h"
@@ -1085,16 +1085,16 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                             1, region, static_cast<std::int32_t>(committed));
                         const Tensor* pre_norm =
                             index.key_pre_norm ? &*index.key_pre_norm : nullptr;
-                        const ops::QsaIndexerWeights weights{&index.query_norm, &index.key_norm,
-                                                             pre_norm};
+                        const ops::qsa27b::Weights weights{&index.query_norm, &index.key_norm,
+                                                           pre_norm, true};
                         // The accepted verification columns are text tokens, so their
                         // three axes are equal: leave rope_positions null but keep the
                         // persistent tail axis plane in step with the live tail.
-                        const ops::QsaIndexerPositions positions{nullptr, &state.tail_axes,
-                                                                nullptr};
-                        ops::qsa_indexer_append(projection, first_position, weights, eps,
-                                                rope_yarn, state.pooled, state.tail, stream,
-                                                positions);
+                        const ops::qsa27b::Positions positions{nullptr, &state.tail_axes,
+                                                              nullptr};
+                        ops::qsa27b::append(projection, first_position, weights, eps,
+                                            rope_yarn, state.pooled, state.tail, stream,
+                                            positions);
                         ++full;
                     }
                     if (full != layers) {
@@ -1472,7 +1472,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // of splitting it, on one device and without a masked drafter, whose context in the
         // image would have to end at the tap too.
         const bool in_pass_taps =
-            !staged.vision && !is_masked_draft_backend(speculative_backend) &&
+            !qsa_indexer_state.has_value() && !staged.vision &&
+            !is_masked_draft_backend(speculative_backend) &&
             !(stage_runtime && stage_runtime->tensor_parallel);
         Tensor rewrite_capture_hidden;
         Tensor* rewrite_capture_hidden_ptr = nullptr;
@@ -2160,14 +2161,9 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                                               : qwen3_5::PagedKVCacheView();
             if (pass.prompt != 0) {
                 pass_segments.push_back(execution::PrefillSegment{
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-                    .ids = std::span<const int>(staged.prompt.token_ids)
-                               .subspan(staged.cursor, pass.prompt),
-=======
                     .ids                    = std::span<const int>(staged.prompt.token_ids)
                                                   .subspan(staged.cursor, pass.prompt),
                     .lane                   = lane,
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
                     .begin                  = staged.cursor,
                     .kv_table_row           = kv_row,
                     .state_source_slot      = pass.selectors.source,

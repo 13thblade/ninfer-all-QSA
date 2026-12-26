@@ -29,7 +29,6 @@
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/kv_stream.h"
-#include "ninfer/ops/qsa_ssd_kv.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
@@ -38,7 +37,7 @@
 #include "ninfer/ops/sliding_window_attention.h"
 #include "models/dspine/drafter.h"
 #include "ninfer/ops/softmax_attention.h"
-#include "ninfer/ops/qsa_indexer.h"
+#include "ninfer/ops/qsa_indexer27b.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/contract/rope_scaling.h"
 #include "ninfer/base.h"
@@ -59,38 +58,7 @@ namespace {
 using execution::dimension;
 namespace workspace = execution::workspace;
 
-// The lookahead path holds one selection plane per call part from the preparing layer until the
-// target consumes it, so the layout reserves that block once for the pass.
-int qsa_lookahead_layers_impl() {
-    const char* setting = std::getenv("NINFER_QSA_LOOKAHEAD");
-    if (setting == nullptr || setting[0] == '\0') { return 0; }
-    const std::string_view value(setting);
-    if (value == "0" || value == "false" || value == "off") { return 0; }
-    if (value == "1" || value == "true" || value == "on" || value == "4" || value == "l-4") {
-        return 4;
-    }
-    if (value == "8" || value == "l-8") { return 8; }
-    throw std::invalid_argument("NINFER_QSA_LOOKAHEAD must be off, 1/l-4 or l-8");
-}
 
-} // namespace
-
-int qsa_lookahead_layers() { return qsa_lookahead_layers_impl(); }
-
-namespace {
-
-// --kv-resident's "auto" is resolved exactly as upstream qwen4_exp_core.cpp:337-338
-// does: device experts keep every position resident, while host/disk experts
-// trade device KV for expert slots using the default hot window. QSA-27B has
-// no host experts by default (EngineOptions::expert_residency == Device), so
-// enabling --qwen38-27b-qsa alone leaves streaming off, matching upstream.
-// An explicit N / all / auto goes through the shared parse_kv_resident_option.
-std::uint32_t resolved_kv_resident_positions(const EngineOptions& options) {
-    return options.kv_resident_positions.value_or(
-        options.expert_residency == ExpertResidency::Device
-            ? 0U
-            : kDefaultKvResidentPositions);
-}
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
 constexpr std::size_t kArenaAlign = 256ULL;
@@ -265,7 +233,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     if (plan.features.mtp() && parameters.mtp && !parameters.mtp->rank_attention.empty()) {
         mtp_kv_head_shares = kv_head_shares;
     }
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     // A sealed cache keeps each layer's edges beside its pages, on the ranks that hold them.
     std::vector<qwen3_5::SealedEdgeShard> edge_shards;
     if (kv_storage_sealed(plan.kv_storage)) {
@@ -291,7 +258,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             }
         }
     }
-=======
+
     // --kv-resident under QSA: the authoritative KV of every full-attention layer lives in
     // pinned host memory at the full history size, and a wide prefill stages that history into
     // one shared 64-position device layer before reading it densely. Keep exactly one device
@@ -333,7 +300,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                       mtp_extra_pages,
                   "MTP Paged KV physical pages exceed int32"))
             : mtp_physical_pages;
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     PersistentLayout out;
     out.decoder = qwen3_5::plan_decoder_state(
         builder_pointers, qwen3_5::DecoderStateSpec{
@@ -467,16 +433,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             };
         }
     }
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     if (!edge_shards.empty()) {
         state_image_spec.sealed_edges = qwen3_5::SealedEdgeStateSpec{
             .layers   = config.full_attention_layers,
             .kv_heads = dimension(config.attention->num_key_value_heads),
             .head_dim = dimension(config.attention->head_dim)};
     }
-    out.state_images = qwen3_5::plan_state_image_device_pool(builder_pointers, state_shards,
-                                                             state_image_spec, edge_shards);
-=======
+
     if (plan.qsa && plan.context_cache.enabled &&
         (plan.context_cache.mode == ContextCacheMode::Hybrid ||
          plan.context_cache.mode == ContextCacheMode::Qsa)) {
@@ -485,8 +448,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         // axes. Hybrid uses it for its host-tier snapshots; the QSA streamed tier uses the same
         // region for its continuation-store image (qsa_write_lane_image captures it with
         // include_qsa, the store resume lands it) so a cross-lane store resume restores the
-        // indexer, not just the text KV. The Legacy cache keeps the continuation live on the
-        // device, so its images carry no QSA region and cost nothing there.
+        // indexer, not just the text KV. Only Hybrid snapshots and the QSA stream store carry it.
         const auto& qsa = config.qsa.value();
         state_image_spec.qsa = qwen3_5::QsaStateSpec{
             .layers   = config.full_attention_layers,
@@ -495,8 +457,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             .tail     = qsa.indexer_compress_ratio - 1,
         };
     }
-    out.state_images =
-        qwen3_5::plan_state_image_device_pool(builder_pointers, state_shards, state_image_spec);
+    out.state_images = qwen3_5::plan_state_image_device_pool(
+        builder_pointers, state_shards, state_image_spec, edge_shards);
     if (state_image_spec.qsa) {
         // The image's QSA region binds the shared indexer planes on rank 0, all lanes in
         // lane-major order: each (lane, layer)'s pooled prefix and live tail from its
@@ -515,7 +477,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         plan.context_cache.mode == ContextCacheMode::Hybrid && !out.state_images.qsa) {
         throw std::logic_error("QSA hybrid state image is missing the QSA indexer region");
     }
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     if (plan.speculative_backend != SpeculativeBackend::None) {
         // A stage records only the GDN layers it holds, in its own device's memory; a
         // tensor-parallel rank only its heads.
@@ -941,11 +902,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         (void)workspace::matrix(layout, DType::I32,
                                                 static_cast<std::int32_t>(qsa.block_budget), last);
                         (void)workspace::matrix(layout, DType::I32, 1, last);
-                        scratch(layout, ops::qsa_indexer_select_workspace_bytes(
+                        scratch(layout, ops::qsa27b::select_workspace_bytes(
                                             last, static_cast<std::int32_t>(blocks),
                                             static_cast<std::int32_t>(qsa.block_budget)));
                         scratch(layout, ops::sparse_softmax_attention_workspace_bytes(
-                                            last, static_cast<std::int32_t>(qsa.block_budget)));
+                                            last, plan.kv_storage,
+                                            static_cast<std::int32_t>(qsa.block_budget)));
                         // The hybrid prefill route calls the read-only dense causal Op over the
                         // layer's complete KV, so this stage needs that Op's transient capacity
                         // too. The layout keeps the peak of its scratch allocations, so the
@@ -1067,7 +1029,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // The parts' widths sum to `last`, and each of the at most kMaximumPrefillSegments
         // parts may pad two planes to the 256-byte alignment, so the block covers the words plus
         // that worst-case padding.
-        if (plan.qsa && qsa_lookahead_layers() != 0) {
+        if (plan.qsa && plan.qsa_lookahead_distance != 0) {
             for (const auto& block : parameters.text.layers) {
                 const auto* attention =
                     std::get_if<execution::AttentionParameters>(&block.mixer);
@@ -1896,7 +1858,6 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                                     " requests at once; max_concurrency is " +
                                     std::to_string(options.max_concurrency));
     }
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     // A context lookup proposes within the drafter's window here; copies past it are n-gram
     // proposals with a width of their own.
     if (options.speculative.lookup_draft_tokens != 0) {
@@ -1904,17 +1865,30 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                                     "drafter's window (--draft-tokens) and copy past it with "
                                     "--ngram-draft-tokens; --lookup-draft-tokens is for the other "
                                     "families");
-=======
-    // --qsa-top-blocks widens the QSA indexer's selection. Without the sparse branch it has
-    // no effect, so it is refused rather than silently dropped.
+    }
     if (options.qsa_top_blocks != 0 && !options.qwen38_27b_qsa) {
         throw std::invalid_argument(
             "qsa_top_blocks requires qwen38_27b_qsa (the QSA sparse attention branch)");
     }
-    // --qwen38-27b-qsa: the sparse path keeps one rank-0 copy of every full-attention
-    // layer's indexer state per concurrent sequence (lane), so several sequences run
-    // side by side, each on its own planes.
+    if (options.qsa_lookahead_distance != 0) {
+        if (!options.qwen38_27b_qsa ||
+            (options.qsa_lookahead_distance != 4 && options.qsa_lookahead_distance != 8)) {
+            throw std::invalid_argument(
+                "--qsa-lookahead takes off/0, l-4/4 or l-8/8 with --qwen38-27b-qsa");
+        }
+    }
     if (options.qwen38_27b_qsa) {
+        if (options.context_cache.enabled &&
+            options.context_cache.mode == ContextCacheMode::Legacy) {
+            throw std::invalid_argument(
+                "qwen38_27b_qsa does not support the legacy context cache; use the hybrid prefix "
+                "cache (default), RAM streaming (--kv-resident), or --no-prefix-reuse");
+        }
+        if (options.context_cache.mode == ContextCacheMode::Qsa &&
+            !options.context_cache.enabled) {
+            throw std::invalid_argument(
+                "ContextCacheMode::Qsa requires the context cache to be enabled");
+        }
         if (!parameters.model.config().text.qsa) {
             throw std::invalid_argument(
                 "qwen38_27b_qsa requires an artifact carrying the QSA block indexer");
@@ -1923,26 +1897,25 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             throw std::invalid_argument(
                 "qwen38_27b_qsa runs on one device without tensor parallelism");
         }
-        // --vision is supported: a multimodal prefill supplies axis-major [T,3]
-        // M-RoPE positions, which run_qsa forwards to the indexer's append/select
-        // so pooled keys rotate at their block's first-token t/h/w. Text and
-        // speculative-verification columns still have three equal axes.
-        // The artifact's own MTP head is the one speculative backend the sparse branch
-        // supports: a verification is one N-column target pass, the verification pools
-        // into a scratch tail and commit() re-pools the accepted columns. Masked draft
-        // backends keep their own KV and replay contract, which is not wired up yet.
+        if (options.max_concurrency > 32) {
+            throw std::invalid_argument(
+                "qwen38_27b_qsa supports at most 32 concurrent requests (--max-concurrency <= 32)");
+        }
         if (options.speculative.backend != SpeculativeBackend::None &&
             options.speculative.backend != SpeculativeBackend::Mtp) {
             throw std::invalid_argument(
                 "qwen38_27b_qsa supports only the model's own MTP speculative backend "
                 "(DFlash/DFlash2/DSpark are not wired to the QSA indexer)");
         }
-        // kv_stream_resolve accepts at most kKvStreamMaxTokens query columns. The pool's
-        // automatic floor is budget + ceil(width / 4) blocks (consecutive verify columns
-        // share their selections); budget is the indexer's selection width, 512 blocks by
-        // default and wider with --qsa-top-blocks. Cap the widest verification when
-        // --kv-resident actually streams (a wider call takes the staging route).
-        if (resolved_kv_resident_positions(options) != 0) {
+        if (kv_storage_sealed(options.kv_cache)) {
+            throw std::invalid_argument(
+                "qwen38_27b_qsa does not support sealed KV cache formats");
+        }
+        if (options.context_cache.mode == ContextCacheMode::Qsa) {
+            if (options.kv_resident_positions.value_or(0U) == 0) {
+                throw std::invalid_argument(
+                    "QSA streamed mode needs a positive --kv-resident window");
+            }
             const std::uint32_t widest = std::max(options.speculative.draft_tokens,
                                                   options.speculative.ngram_draft_tokens);
             if (widest + 1U > static_cast<std::uint32_t>(ops::kKvStreamMaxTokens)) {
@@ -1951,45 +1924,9 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                     "(--kv-resident with --draft-tokens / --ngram-draft-tokens)");
             }
         }
-    } else if (options.kv_resident_positions.has_value() &&
-               resolved_kv_resident_positions(options) != 0) {
-        // Only an EXPLICIT --kv-resident is refused without the QSA flag. An
-        // unset value (upstream "auto") is left to the upstream preset and must
-        // not change the dense path or raise a new error here.
+    } else if (options.kv_resident_positions.value_or(0U) != 0) {
         throw std::invalid_argument(
-            "--kv-resident needs --qwen38-27b-qsa on this model (Qwen3.8-Flash-Next "
-            "uses its own executor)");
-    }
-    if (!options.kv_ssd_dir.empty() && options.host_kv_resident_positions == 0) {
-        throw std::invalid_argument("--kv-ssd-dir needs --hostKV-resident (the SSD KV tier)");
-    }
-    if (options.host_kv_resident_positions != 0) {
-        if (options.max_concurrency > 32) {
-            throw std::invalid_argument(
-                "--hostKV-resident supports at most 32 concurrent requests (the SSD prefetch "
-                "mailbox has one slot per lane)");
-        }
-        if (!options.qwen38_27b_qsa) {
-            throw std::invalid_argument("--hostKV-resident needs --qwen38-27b-qsa");
-        }
-        if (resolved_kv_resident_positions(options) == 0) {
-            throw std::invalid_argument(
-                "--hostKV-resident needs a streaming --kv-resident window (not 0 or all)");
-        }
-        if (options.kv_cache != KvCacheStorage::BFloat16) {
-            throw std::invalid_argument(
-                "--hostKV-resident currently supports --kv-dtype bf16 only: the quantized KV "
-                "profiles carry scale planes whose SSD record layout is not implemented yet");
-        }
-        if (options.context_cache.enabled) {
-            throw std::invalid_argument(
-                "--hostKV-resident does not support context caching yet; disable it (ninfer "
-                "disables it by default)");
-        }
-        if (options.host_kv_resident_positions < 128) {
-            throw std::invalid_argument("--hostKV-resident must be at least 128 positions");
-        }
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
+            "--kv-resident on Qwen3.5-core models requires --qwen38-27b-qsa");
     }
     // Decode and verify rounds run the target's projections with the prefill's Linear policies, one
     // call over every lane's verify columns. The cuBLAS prefill route has to stay out of them -- it
@@ -2165,6 +2102,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->invariant_attention = inputs.invariant_attention;
     impl->qsa                 = inputs.qsa;
     impl->qsa_prefill         = inputs.qsa_prefill;
+    impl->qsa_lookahead_distance = inputs.qsa_lookahead_distance;
     impl->draft_window        = inputs.draft_window;
     impl->lookup_ngram        = inputs.lookup_ngram;
     impl->mtp_policy          = inputs.mtp_policy;
@@ -2187,21 +2125,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->steering_adapters   = inputs.steering_adapters;
     impl->steering_vectors    = inputs.steering_vectors;
     impl->kv_resident_positions = inputs.kv_resident_positions;
-    impl->host_kv_resident_positions = inputs.host_kv_resident_positions;
-    impl->kv_ssd_dir = inputs.kv_ssd_dir;
-    if (inputs.qsa && inputs.kv_resident_positions != 0) {
-        // The pool serves decode and verification only: a prefill reads the staged layer, because
-        // its columns are committed prompt tokens and cannot be narrowed. Consecutive drafts'
-        // selections overlap heavily, so the pool does not reserve one window per column: the
-        // floor is ONE selection window plus one block per column, (--qsa-top-blocks + T) * 4
-        // tokens, i.e. `budget + width` pages. A round whose union outgrows the pool keeps column
-        // 0's selection and the blocks that call wrote and drops the draft columns
-        // (resolve_kernel), which accepts nothing from that round -- that is the documented
-        // tuning lever, not a failure: a user who wants every draft column's full selection
-        // raises --kv-resident, and the floor never shrinks below one window plus the writes.
-        // When this floor times four tokens is not below the context, streaming is off and every
-        // full-attention layer keeps its KV resident. An explicit --kv-resident above the floor
-        // is still honoured.
+    if (inputs.qsa && impl->context_cache.mode == ContextCacheMode::Qsa) {
+        if (inputs.kv_resident_positions == 0) {
+            throw std::invalid_argument("ContextCacheMode::Qsa requires a positive --kv-resident");
+        }
         const std::uint32_t width = widest_verify_window(*impl) + 1U;
         const std::uint32_t budget =
             inputs.parameters->text.qsa_block_budget != 0
@@ -2213,31 +2140,29 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 ops::kKvStreamPageTokens,
             floor_blocks);
         const std::uint32_t pages = page_count(inputs.capacity);
-        if (static_cast<std::uint64_t>(slots) * ops::kKvStreamPageTokens < inputs.capacity) {
-            impl->stream_slots  = slots;
-            impl->stream_width  = width;
-            impl->stream_pages  = pages;
-            impl->stream_blocks = pages * (kPagedKVPageSize / ops::kKvStreamPageTokens);
-            impl->stream_heads  = inputs.parameters->model.config().text.attention
-                                      ? inputs.parameters->model.config()
-                                            .text.attention->num_key_value_heads
-                                      : 0;
-        } else if (budget > static_cast<std::uint32_t>(ops::kQsaTopBlocksDefault)) {
-            // The floor still exceeds the context: streaming is off and every full-attention
-            // layer keeps its KV resident.
-            impl->stream_warning =
-                "QSA history window of " + std::to_string(budget * ops::kQsaBlockTokens) +
-                " tokens: a streamed call needs " + std::to_string(floor_blocks) +
-                " blocks for column 0 plus one draft column, so the " +
-                std::to_string(inputs.capacity) +
-                "-token context no longer fits the --kv-resident pool and every full-attention "
-                "layer keeps its KV resident; a smaller --max-context or "
-                "--qsa-top-blocks restores streaming";
-        }
-        if (inputs.host_kv_resident_positions != 0 && impl->stream_slots == 0) {
+        if (static_cast<std::uint64_t>(slots) * ops::kKvStreamPageTokens >= inputs.capacity) {
             throw std::invalid_argument(
-                "--hostKV-resident needs an active --kv-resident streaming window: lower "
-                "--max-context or --qsa-top-blocks so the stream pool floor fits the context");
+                "QSA RAM streaming window cannot fit inside --max-context: --kv-resident window " +
+                std::to_string(inputs.kv_resident_positions) + " tokens and the QSA pool floor of " +
+                std::to_string(floor_blocks * ops::kKvStreamPageTokens) +
+                " tokens (--qsa-top-blocks plus verify columns) must stay below --max-context " +
+                std::to_string(inputs.capacity) +
+                " tokens; lower --kv-resident or --qsa-top-blocks, or raise --max-context");
+        }
+        impl->stream_slots  = slots;
+        impl->stream_width  = width;
+        impl->stream_pages  = pages;
+        impl->stream_blocks = pages * (kPagedKVPageSize / ops::kKvStreamPageTokens);
+        impl->stream_heads  = inputs.parameters->model.config().text.attention
+                                  ? inputs.parameters->model.config()
+                                        .text.attention->num_key_value_heads
+                                  : 0;
+    }
+    if (inputs.qsa) {
+        const bool want_stream =
+            impl->context_cache.enabled && impl->context_cache.mode == ContextCacheMode::Qsa;
+        if (want_stream != (impl->stream_slots != 0)) {
+            throw std::logic_error("QSA context cache mode and stream window plan disagree");
         }
     }
     impl->persistent          = persistent_layout(*impl);
@@ -2584,14 +2509,9 @@ std::uint32_t vision_item_token_bound(std::uint32_t capacity, const models::Load
 
 // The rotation past the native window, as every family resolves it (rope_scaling.h); this family
 // takes YaRN and linear position interpolation alike, for its text and MTP layers.
-// --qsa-prefill resolves whether prefill takes the QSA sparse branch. The explicit flag wins;
-// without it the legacy NINFER_QSA_DENSE_PREFILL=0 keeps working (that spelling means "not dense",
-// i.e. sparse prefill). Anything else, including an unset variable, keeps the artifact default of
-// a dense prefill with QSA applied to decode only.
+// --qsa-prefill selects sparse prefill explicitly; the default keeps prefill dense.
 bool resolved_qsa_prefill(const EngineOptions& options) noexcept {
-    if (options.qsa_prefill) { return true; }
-    const char* setting = std::getenv("NINFER_QSA_DENSE_PREFILL");
-    return setting != nullptr && std::string_view(setting) == "0";
+    return options.qsa_prefill;
 }
 
 ops::RopeYarn planned_rope_yarn(const execution::Parameters& parameters,
@@ -2661,11 +2581,11 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .invariant_attention        = options.invariant_attention,
         .qsa                        = options.qwen38_27b_qsa,
         .qsa_prefill                = resolved_qsa_prefill(options),
-        .kv_resident_positions      = resolved_kv_resident_positions(options),
-        .host_kv_resident_positions = options.host_kv_resident_positions,
-        .kv_ssd_dir                 = options.kv_ssd_dir.empty()
-                                          ? std::string(ops::kQsaSsdDefaultDirectory)
-                                          : options.kv_ssd_dir,
+        .qsa_lookahead_distance     = options.qsa_lookahead_distance,
+        .kv_resident_positions      = (options.qwen38_27b_qsa &&
+                                       options.context_cache.mode == ContextCacheMode::Qsa)
+                                          ? options.kv_resident_positions.value_or(0U)
+                                          : 0U,
         .draft_window               = options.speculative.draft_tokens,
         .lookup_ngram               = options.speculative.lookup_ngram,
         .mtp_policy                 = options.speculative.mtp_policy,
@@ -2697,11 +2617,6 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     // row-bound KV views, but a multi-lane replay batch is an arbitrary subset of lanes, so no
     // single capture can serve it. QSA with more than one lane runs without CUDA graphs.
     if (inputs.qsa && inputs.max_concurrency > 1) {
-        inputs.use_cuda_graph = false;
-    }
-    // --hostKV-resident: the target layer waits on the host for its SSD prefetch, so the decode
-    // path cannot be a captured CUDA graph (a capture cannot block on the host).
-    if (inputs.host_kv_resident_positions != 0) {
         inputs.use_cuda_graph = false;
     }
     // --qwen38-27b-qsa: the QSA indexer state now rides in the StateImage (the pooled block keys,

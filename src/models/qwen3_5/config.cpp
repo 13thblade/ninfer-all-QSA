@@ -169,7 +169,7 @@ TextConfig text(const Json& value, bool mtp) {
     }
     // QSA-27B carries a learned block indexer on its full-attention layers. Stock
     // artifacts have none of these fields and keep dense full attention. The geometry is
-    // the one ninfer::ops::qsa_indexer implements: 4-token blocks and four 128-dim heads.
+    // the QSA-27B indexer implements (ops::qsa27b): 4-token blocks and four 128-dim heads.
     // The budget is the artifact's own selection width, which the range the ops compile in
     // bounds; --qsa-top-blocks may widen the selection at run time without touching it.
     static constexpr const char* qsa_fields[] = {
@@ -190,7 +190,7 @@ TextConfig text(const Json& value, bool mtp) {
             qsa.block_budget() > static_cast<std::uint32_t>(ops::kQsaTopBlocksMax)) {
             throw ArtifactError(
                 "QSA indexer geometry must be 4 heads x 128 with 4-token blocks and a budget "
-                "of at most 2048 blocks");
+                "whose block budget is positive and at most 65536 blocks");
         }
         if (out.full_attention_layers == 0) {
             throw ArtifactError("QSA indexer needs full-attention layers");

@@ -214,9 +214,6 @@ public:
     // resolved the Host state slots, Host KV bytes and long-anchor count here, so a reader that
     // reports or enforces capacity must take them from the plan rather than from raw options.
     [[nodiscard]] const ContextCacheOptions& context_cache_options() const noexcept;
-    // A startup diagnostic planning could not publish itself: a --kv-resident stream pool that a
-    // raised --qsa-top-blocks no longer fits the context. Empty when there is nothing to say.
-    [[nodiscard]] const std::string& stream_warning() const noexcept;
 
 public:
     // Family-private construction/storage seam; exact packages expose only the completed alias.
@@ -1304,15 +1301,10 @@ public:
 
     // Hybrid prefix cache mode (ContextCacheMode::Hybrid). Admission runs as the same context
     // transaction the Engine drives for Legacy materialization: quote, reserve, then
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
     // progress_context_transaction publishes the started sequence. Without `may_wait` a quote
     // reports TemporarilyBlocked where it would otherwise wait for copies in flight.
     [[nodiscard]] bool hybrid_prefix_cache() const noexcept;
     [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPrompt& prompt,
-=======
-    // progress_context_transaction publishes the started sequence.
-    [[nodiscard]] bool hybrid_prefix_cache() const noexcept;    [[nodiscard]] HybridAdmissionQuote hybrid_quote(const PreparedPrompt& prompt,
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
                                                     const RequestBasePlan& base,
                                                     runtime::LaneId destination, bool may_wait);
     [[nodiscard]] runtime::ContextTransactionReserveStatus

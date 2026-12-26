@@ -279,14 +279,6 @@ ninfer_add_test(ninfer_qwen3_5_structured_round_test
   LIBRARIES ninfer_model_runtime ninfer_core)
 set_tests_properties(ninfer_qwen3_5_structured_round_test PROPERTIES SKIP_RETURN_CODE 77)
 
-# The M-RoPE axis count of a cold, prefix-append and multimodal text prefill, plus the
-# post-media `index + rope_delta` equivalence a prefix-append prefill relies on (CPU only).
-ninfer_add_test(ninfer_qwen3_5_prefill_rope_axes_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_rope_axes.cpp"
-  LIBRARIES ninfer_model_runtime)
-
-# The streamed-KV overflow fallback: per-lane overflow words, the degradation mask and the
-# MTP row metadata a degraded round publishes (CPU only).
 ninfer_add_test(ninfer_qwen3_5_qsa_stream_fallback_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_stream_fallback.cpp"
   LIBRARIES ninfer_core)
@@ -302,3 +294,8 @@ ninfer_add_test(ninfer_qsa_continuation_store_test
 ninfer_add_test(ninfer_qwen3_5_qsa_lane_prefix_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_lane_prefix.cpp"
   LIBRARIES ninfer_model_runtime)
+
+ninfer_add_test(ninfer_qwen3_5_qsa_paths_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_paths_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen3_5_qsa_paths_real_test PROPERTIES SKIP_RETURN_CODE 77)

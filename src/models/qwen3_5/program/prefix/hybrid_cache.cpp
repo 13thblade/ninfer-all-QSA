@@ -122,6 +122,10 @@ HybridPrefixCache::~HybridPrefixCache() {
             (void)ninfer::wait_for_event(write.done);
             (void)cudaEventDestroy(write.done);
         }
+        if (write.qsa_done != nullptr) {
+            (void)ninfer::wait_for_event(write.qsa_done);
+            (void)cudaEventDestroy(write.qsa_done);
+        }
     }
     recycle_events(restore_);
     for (RestoreBatch& batch : landing_) { recycle_events(batch); }
@@ -350,12 +354,8 @@ void HybridPrefixCache::order_after(RankStreams producers, cudaStream_t consumer
 // ---- Host write-through ------------------------------------------------------------------------
 
 bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, SnapshotRef keep,
-<<<<<<< 5e6ea10d1f115dfaa3c00201f1df6e5cc463ab7d
-                                                  RankStreams producers, cudaStream_t transfer) {
-=======
-                                                  cudaStream_t producer, cudaStream_t transfer,
+                                                  RankStreams producers, cudaStream_t transfer,
                                                   std::uint32_t qsa_lane) {
->>>>>>> 223dfe009998b3724d8bb15bd8169ef04b57da08
     if (!host_tier() || !index_->valid(snapshot) || !images_[snapshot.index].valid()) {
         return false;
     }
@@ -376,6 +376,10 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         (void)ninfer::wait_for_stream(transfer);
         if (!pending_.empty() && pending_.back().snapshot == snapshot) {
             if (pending_.back().done != nullptr) { spare_events_.push_back(pending_.back().done); }
+            if (pending_.back().qsa_done != nullptr) {
+                (void)ninfer::wait_for_event(pending_.back().qsa_done);
+                spare_events_.push_back(pending_.back().qsa_done);
+            }
             pending_.pop_back();
         }
         index_->abort_snapshot_host_fill(snapshot);
@@ -389,10 +393,14 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
             segments.push_back(slab(view.host_slabs[i]));
         }
         order_after(producers, transfer);
+        const bool do_qsa = static_cast<bool>(host_layout_.qsa_pooled) && qsa_lane != 0xFFFFFFFFU;
+        const cudaStream_t qsa_copy_stream =
+            do_qsa ? ((producers[0] != nullptr && producers[0] != transfer) ? producers[0] : transfer)
+                   : nullptr;
         state_pool_->copy_to_host_segments(states_->physical_slot(images_[snapshot.index]),
                                            segments, host_layout_.slab_bytes,
-                                           on_every_rank(transfer), /*include_qsa=*/true,
-                                           /*qsa_stream=*/nullptr, qsa_lane);
+                                           on_every_rank(transfer), /*include_qsa=*/do_qsa,
+                                           /*qsa_stream=*/qsa_copy_stream, qsa_lane);
         std::uint64_t bytes = host_layout_.image_bytes;
         if (view.tail_len != 0) {
             write_scratch_.clear();
@@ -405,6 +413,11 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         write.snapshot = snapshot;
         write.done     = take_event();
         pending_.push_back(std::move(write));
+        if (qsa_copy_stream != nullptr && qsa_copy_stream != transfer) {
+            pending_.back().qsa_done = take_event();
+            CUDA_CHECK(cudaEventRecord(pending_.back().qsa_done, qsa_copy_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(transfer, pending_.back().qsa_done, 0));
+        }
         CUDA_CHECK(cudaEventRecord(pending_.back().done, transfer));
         ++counters_.host_image_writes;
         counters_.host_write_bytes += bytes;
@@ -486,6 +499,10 @@ void HybridPrefixCache::publish_write(PendingWrite& write) {
     }
     spare_events_.push_back(write.done);
     write.done = nullptr;
+    if (write.qsa_done != nullptr) {
+        spare_events_.push_back(write.qsa_done);
+        write.qsa_done = nullptr;
+    }
 }
 
 void HybridPrefixCache::poll() {
@@ -804,6 +821,10 @@ void HybridPrefixCache::clear() noexcept {
         if (write.done != nullptr) {
             (void)ninfer::wait_for_event(write.done);
             spare_events_.push_back(write.done);
+        }
+        if (write.qsa_done != nullptr) {
+            (void)ninfer::wait_for_event(write.qsa_done);
+            spare_events_.push_back(write.qsa_done);
         }
     }
     pending_.clear();
