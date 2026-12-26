@@ -639,6 +639,48 @@ int scenario_stream_ppl(const char* artifact, std::uint32_t lookahead) {
     return 0;
 }
 
+// Diagnostic-only prefill driver on Generation Engine (VRAM or RAM-streamed QSA) over the exact
+// first 65,536 raw tokens of wikitext (tokenize_text, no chat template offset), so every diagnostic
+// sample position 57537..65035 occurs in prefill on identical token ids to ninfer-perplexity.
+// Runs only when NINFER_QSA_REAL_SCENARIO=stream-diag-prefill and NINFER_QSA_DIAG_DIR is set.
+int scenario_stream_diag_prefill(const char* artifact, std::uint32_t lookahead) {
+    const bool stream = [] {
+        const char* v = std::getenv("NINFER_QSA_PPL_MODE");
+        return v == nullptr || std::string_view(v) != "vram";
+    }();
+    const std::uint32_t kv_resident = env_u32("NINFER_QSA_PPL_KV_RESIDENT", 16384);
+    const std::uint32_t context = env_u32("NINFER_QSA_PPL_CONTEXT", 65536);
+    const char* text_env = std::getenv("NINFER_QSA_PPL_TEXT");
+    const std::string text_path = text_env != nullptr && *text_env != '\0'
+                                      ? text_env
+                                      : "/run/media/cz/Files3/temp_script/qsa_64k_matrix/wikitext-00-01.txt";
+    std::ifstream in(text_path, std::ios::binary);
+    if (!in) { return check(false, "cannot open diag text file"); }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    ninfer::EngineOptions options = qsa_options(
+        artifact, stream ? ninfer::ContextCacheMode::Qsa : ninfer::ContextCacheMode::Hybrid,
+        stream, 1, context, context, 1024, stream ? std::optional<std::uint32_t>{kv_resident}
+                                                 : std::optional<std::uint32_t>{0},
+        stream ? std::optional<std::size_t>{std::size_t{1} << 30} : std::optional<std::size_t>{},
+        lookahead, ninfer::KvCacheStorage::BFloat16);
+    options.enable_vision = false;
+    options.cuda_graph_mode = ninfer::CudaGraphMode::Off;
+    options.qsa_prefill = false; // dense prefill: teacher identical to dense-prefill reference teacher
+    options.qsa_top_blocks = 512;
+    ninfer::Engine engine(std::move(options));
+    const std::vector<ninfer::TokenId> tokens = engine.tokenize_text(text);
+    if (tokens.size() < context) { return check(false, "diag text shorter than window"); }
+    const std::vector<ninfer::TokenId> window(tokens.begin(), tokens.begin() + context);
+    ninfer::RequestOptions req = greedy(4, false, false);
+    const ninfer::GenerationResult out =
+        engine.generate(engine.prepare_tokens(window, true, false, true), req);
+    std::cout << "stream-diag-prefill ok prompt=" << out.prompt.prompt_tokens
+              << " reused=" << out.reused_prompt_tokens
+              << " gen=" << out.generated_token_ids.size() << '\n';
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -698,6 +740,14 @@ int main() {
             return scenario_stream_ppl(artifact, lookahead) == 0 ? 0 : 1;
         } catch (const std::exception& error) {
             std::cerr << "stream-ppl scenario threw: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (scenario == "stream-diag-prefill") {
+        try {
+            return scenario_stream_diag_prefill(artifact, lookahead) == 0 ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::cerr << "stream-diag-prefill threw: " << error.what() << '\n';
             return 1;
         }
     }
