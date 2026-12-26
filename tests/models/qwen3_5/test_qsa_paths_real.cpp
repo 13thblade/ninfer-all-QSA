@@ -693,6 +693,14 @@ int main() {
         std::cerr << "QSA real scenario threw: " << error.what() << '\n';
         return 1;
     }
+    if (scenario == "stream-ppl") {
+        try {
+            return scenario_stream_ppl(artifact, lookahead) == 0 ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::cerr << "stream-ppl scenario threw: " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }
