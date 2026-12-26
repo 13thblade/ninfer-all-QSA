@@ -224,6 +224,7 @@ QsaAdmissionQuote ProgramImpl::qsa_quote(const PreparedPromptData& prompt,
     quote->sampling                   = plan.sampling;
     quote->grammar                    = plan.grammar;
     quote->logprobs                   = plan.logprobs;
+    quote->prompt_logprobs            = plan.prompt_logprobs;
     quote->readout_tokens             = plan.readout_tokens;
     quote->branches                   = plan.branches;
     quote->drafting                   = plan.drafting;

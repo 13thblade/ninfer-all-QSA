@@ -371,6 +371,7 @@ struct QsaQuoteImpl {
     ops::SamplingConfig sampling;
     std::shared_ptr<text::GrammarState> grammar;
     bool logprobs                             = false;
+    bool prompt_logprobs                      = false;
     std::vector<TokenId> readout_tokens;
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
     bool drafting                             = true;
