@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,7 +54,6 @@ ninfer::RequestOptions greedy(std::uint32_t outputs, bool logprobs, bool allow_r
     options.execution.sampling.temperature    = 0.0F;
     options.execution.allow_prefix_reuse      = allow_reuse;
     options.execution.logprobs                = logprobs;
-    options.execution.speculative_drafting    = false;
     options.stop.include_model_defaults       = false;
     return options;
 }
@@ -127,7 +127,7 @@ int scenario_chunk(const char* artifact, std::uint32_t lookahead, ninfer::KvCach
         options.qsa_prefill = sparse_prefill;
         ninfer::Engine engine(std::move(options));
         ninfer::RequestOptions req = greedy_readout(16, false);
-        return engine.generate(engine.prepare_tokens(prompt, true, false, false), req);
+        return engine.generate(engine.prepare_tokens(prompt, true, false, true), req);
     };
 
     int failures = 0;
@@ -208,7 +208,7 @@ int scenario_hybrid_taps(const char* artifact, std::uint32_t lookahead,
         (void)seed;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (pressure) {
-            (void)engine.generate(engine.prepare_tokens(synthetic_tokens(3900, 77), true, false, false),
+            (void)engine.generate(engine.prepare_tokens(synthetic_tokens(3900, 77), true, false, true),
                                   greedy(4, false, true));
         }
         const ninfer::RuntimeStats before = engine.runtime_stats();
@@ -306,7 +306,7 @@ int scenario_stream_store(const char* artifact, std::uint32_t lookahead,
     for (std::size_t i = 0; i < 3; ++i) {
         ninfer::RequestOptions req = greedy(12, true, true);
         const ninfer::GenerationResult r =
-            engine.generate(engine.prepare_tokens(prompts[i], true, false, false), req);
+            engine.generate(engine.prepare_tokens(prompts[i], true, false, true), req);
         ledgers[i] = prompts[i];
         ledgers[i].insert(ledgers[i].end(), r.generated_token_ids.begin(),
                           r.generated_token_ids.end());
@@ -323,7 +323,7 @@ int scenario_stream_store(const char* artifact, std::uint32_t lookahead,
             t2.insert(t2.end(), extra.begin(), extra.end());
             ninfer::RequestOptions req = greedy_readout(16, true);
             const ninfer::GenerationResult r =
-                engine.generate(engine.prepare_tokens(t2, true, false, false), req);
+                engine.generate(engine.prepare_tokens(t2, true, false, true), req);
             std::cout << "stream-store resume round=" << round << " session=" << i
                       << " prompt_tokens=" << t2.size() << " reused=" << r.reused_prompt_tokens
                       << " path=" << static_cast<int>(r.prefix_reuse_path) << '\n';
@@ -343,7 +343,7 @@ int scenario_stream_store(const char* artifact, std::uint32_t lookahead,
         for (std::size_t i = 0; i < resumed.size(); ++i) {
             ninfer::RequestOptions req = greedy_readout(16, false);
             const ninfer::GenerationResult ref = ref_engine.generate(
-                ref_engine.prepare_tokens(turn2_prompts[i], true, false, false), req);
+                ref_engine.prepare_tokens(turn2_prompts[i], true, false, true), req);
             float rg = 0.0F;
             const float gap = logprob_gap(resumed[i].content_logprobs.at(0),
                                           ref.content_logprobs.at(0), rg);
@@ -397,6 +397,8 @@ int scenario_branches(const char* artifact, ninfer::ContextCacheMode mode,
         lookahead, kv_dtype);
     ninfer::Engine engine(std::move(options));
     int failures = 0;
+    failures += check(engine.runs_branches(), "QSA engine reports runs_branches() == false");
+    if (failures != 0) { return failures; }
 
     for (int r = 0; r < 4; ++r) {
         const std::uint32_t prefix_len = 2600U + static_cast<std::uint32_t>(r);
@@ -413,7 +415,7 @@ int scenario_branches(const char* artifact, ninfer::ContextCacheMode mode,
         std::vector<ninfer::TokenLogprob> alone, after;
         for (std::size_t j = 0; j < 4; ++j) {
             const ninfer::GenerationResult r_alone = engine.generate(
-                engine.prepare_tokens(full[j], true, false, false), greedy_readout(1, false));
+                engine.prepare_tokens(full[j], true, false, true), greedy_readout(1, false));
             alone.push_back(r_alone.content_logprobs.at(0));
         }
 
@@ -421,7 +423,7 @@ int scenario_branches(const char* artifact, ninfer::ContextCacheMode mode,
         branches.reserve(4);
         for (std::size_t j = 0; j < 4; ++j) {
             branches.push_back(ninfer::GenerationBranch{
-                .prompt = engine.prepare_tokens(full[j], true, false, false),
+                .prompt = engine.prepare_tokens(full[j], true, false, true),
                 .readout_tokens = std::vector<ninfer::TokenId>(kReadout.begin(), kReadout.end())});
         }
         ninfer::RequestOptions req_branches = greedy(1, true, true);
@@ -438,7 +440,7 @@ int scenario_branches(const char* artifact, ninfer::ContextCacheMode mode,
 
         for (std::size_t j = 0; j < 4; ++j) {
             const ninfer::GenerationResult r_after = engine.generate(
-                engine.prepare_tokens(full[j], true, false, false), greedy_readout(1, false));
+                engine.prepare_tokens(full[j], true, false, true), greedy_readout(1, false));
             after.push_back(r_after.content_logprobs.at(0));
         }
 
@@ -454,9 +456,9 @@ int scenario_branches(const char* artifact, ninfer::ContextCacheMode mode,
         const std::vector<ninfer::TokenId> tail_tokens = synthetic_tokens(47, 900 + r);
         cont.insert(cont.end(), tail_tokens.begin(), tail_tokens.end());
         const ninfer::GenerationResult reused_cont = engine.generate(
-            engine.prepare_tokens(cont, true, false, false), greedy_readout(4, true));
+            engine.prepare_tokens(cont, true, false, true), greedy_readout(4, true));
         const ninfer::GenerationResult cold_cont = engine.generate(
-            engine.prepare_tokens(cont, true, false, false), greedy_readout(4, false));
+            engine.prepare_tokens(cont, true, false, true), greedy_readout(4, false));
         float rg = 0.0F;
         const float gap = logprob_gap(reused_cont.content_logprobs.at(0),
                                       cold_cont.content_logprobs.at(0), rg);
@@ -466,6 +468,48 @@ int scenario_branches(const char* artifact, ninfer::ContextCacheMode mode,
                           "post-branch prefix-reused continuation diverged from cold read");
     }
     return failures;
+}
+
+int scenario_stream_cleanup(const char* artifact, std::uint32_t lookahead,
+                            ninfer::KvCacheStorage kv_dtype) {
+    std::mutex diag_mutex;
+    std::vector<std::string> store_warnings;
+    {
+        ninfer::EngineOptions options = qsa_options(
+            artifact, ninfer::ContextCacheMode::Qsa, true, 2, 16384, 32768, 512, 1536,
+            std::size_t{2} << 30, lookahead, kv_dtype);
+        options.diagnostic_observer.callback = [&](const ninfer::Diagnostic& diagnostic) {
+            if (diagnostic.message.find("without an owner") != std::string::npos ||
+                diagnostic.message.find("rebuilt the context stores") != std::string::npos) {
+                std::lock_guard<std::mutex> lock(diag_mutex);
+                store_warnings.push_back(diagnostic.message);
+            }
+        };
+        ninfer::Engine engine(std::move(options));
+        std::vector<ninfer::TokenId> prompt = synthetic_tokens(600, 41);
+        for (int turn = 0; turn < 2; ++turn) {
+            if (turn == 1) {
+                const std::vector<ninfer::TokenId> extra = synthetic_tokens(37, 42);
+                prompt.insert(prompt.end(), extra.begin(), extra.end());
+            }
+            ninfer::RequestOptions req = greedy_readout(8, true);
+            const ninfer::GenerationResult result =
+                engine.generate(engine.prepare_tokens(prompt, true, false, true), req);
+            if (result.generated_token_ids.size() != 8) {
+                return check(false, "stream-cleanup turn did not generate 8 tokens");
+            }
+        }
+    }
+    std::size_t warnings = 0;
+    std::string detail;
+    {
+        std::lock_guard<std::mutex> lock(diag_mutex);
+        warnings = store_warnings.size();
+        if (!store_warnings.empty()) { detail = store_warnings.front(); }
+    }
+    return check(warnings == 0,
+                 "RAM-streamed QSA shutdown left unowned store state (" +
+                     std::to_string(warnings) + "): " + detail);
 }
 
 } // namespace
@@ -503,6 +547,9 @@ int main() {
         }
         if (all || scenario == "stream-store") {
             failures += scenario_stream_store(artifact, lookahead, kv_dtype);
+        }
+        if (all || scenario == "stream-cleanup") {
+            failures += scenario_stream_cleanup(artifact, lookahead, kv_dtype);
         }
         if (all || scenario == "branches-hybrid") {
             failures += scenario_branches(artifact, ninfer::ContextCacheMode::Hybrid, lookahead,

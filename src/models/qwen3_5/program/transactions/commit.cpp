@@ -1143,6 +1143,14 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
         if (active_continuations[lane] < continuation_capacity) {
             clear_lane_best_effort(active_sequence(lane), requests[lane]);
         }
+        if (qsa_stream_state.has_value()) {
+            // Idle QSA lanes keep their live/snapshot states and prefix record across turns
+            // (qsa_finish_lane). Drop them without saving new store images (a failure cleanup
+            // must not publish suspect state), and end the tenure before the idle check.
+            qsa_drop_lane_retention(lane, false);
+            if (lane < qsa_lane_prefix.size()) { qsa_lane_prefix[lane].clear(); }
+            qsa_end_lane_tenure(lane);
+        }
         invalidate_lane(lane);
     }
     if (hybrid_) {
@@ -1264,6 +1272,15 @@ bool ProgramImpl::rebuild_context_stores() noexcept {
     // The hybrid prefix cache binds the stores by pointer; fail_all_cleanup already released
     // every reference it held, so it is recreated empty against the new stores.
     hybrid_lanes_.fill(HybridLaneState{});
+    // Stores have already been replaced above: only drop stale handle values here, never call
+    // release on the new stores with handles from the old ones.
+    qsa_lane_retention_.fill(QsaLaneRetention{});
+    if (qsa_stream_state.has_value()) {
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (lane < qsa_lane_prefix.size()) { qsa_lane_prefix[lane].clear(); }
+            qsa_end_lane_tenure(lane);
+        }
+    }
     if (hybrid_) {
         hybrid_.reset();
         try {
