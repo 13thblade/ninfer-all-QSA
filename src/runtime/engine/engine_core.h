@@ -122,7 +122,6 @@ public:
           // minimum still holds the GPU far past a small stall budget. Its steps may be cut to
           // one 128-token alignment instead; every other model keeps the 512 floor.
           pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
-          pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
                   context_cost,
                   options.qwen38_27b_qsa ? kPacedPrefillMinimumQsaStep
                                         : kMinimumPacedPrefillTokens),
